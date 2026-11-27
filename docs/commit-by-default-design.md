@@ -102,8 +102,7 @@ What the reviewers may read depends on whether the workspace matches the reviewe
   version control, with `git show <rev>:<path>` or `cm cat <path>#<spec>`, never from the
   workspace. The Claude reviewer uses the plain review prompt, because `code-review` reads
   workspace files. Pending changes in the workspace then do not matter, so no question is
-  asked, and nothing is copied, which a Plastic workspace of several hundred gigabytes rules
-  out.
+  asked, and nothing is copied, which a large Plastic workspace rules out.
 
 `-Diff` accepts:
 
@@ -119,8 +118,8 @@ naming the exact base and end revisions and the commands to list and read them.
 Because reviewers no longer run code, the implement and continue prompts say that the
 implementer is the only one who runs builds and tests. Across rounds it keeps track of what
 each change needs re-tested. Its summary must list the checks it ran and the checks it could
-not run and why, for example a Unity test run that failed because the project was open in the
-editor. Reviewers still do not see the implementer's report.
+not run and why, for example a test run that could not start because another program had the
+project open. Reviewers still do not see the implementer's report.
 
 ## Report and SKILL.md
 
