@@ -1,6 +1,7 @@
 # Continues an earlier run's implementer session with corrections, as the workflow's continue
 # step. Invoke-ArchonReview.ps1 passes the session through workflow inputs, which Archon gives
 # bash steps as environment variables, so multiline corrections need no command-line quoting.
+#Requires -Version 7.3
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$ArtifactDirectory

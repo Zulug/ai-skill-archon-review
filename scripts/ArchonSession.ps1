@@ -2,22 +2,51 @@
 # file. The cross-check and implementer-continuation runners send turns with it, and the run
 # report and launcher use it to find executables and session IDs. Provider details live only
 # here, so a different provider in models.yaml needs no change in the callers.
+# Every script runs under PowerShell 7 on Windows, macOS, and Linux.
+#Requires -Version 7.3
 
 $script:ArchonUtf8 = [Text.UTF8Encoding]::new($false)
 
+# Windows keeps looking for the native .exe only, so an npm .cmd shim earlier on PATH does not
+# replace it. Elsewhere executables have no extension.
+function Find-ArchonApplication([string]$Name) {
+    $file = if ($IsWindows) { "$Name.exe" } else { $Name }
+    $command = Get-Command $file -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($command) { $command.Source }
+}
+
 function Get-ArchonExecutable {
-    $command = Get-Command archon.exe -ErrorAction SilentlyContinue
-    if ($command) { $command.Source } else { Join-Path $env:USERPROFILE '.archon\bin\archon.exe' }
+    $found = Find-ArchonApplication 'archon'
+    if ($found) { return $found }
+    # The Archon installer records where it put the binary.
+    $install = Join-Path $HOME '.archon/install.json'
+    if (Test-Path -LiteralPath $install -PathType Leaf) {
+        $binary = (Get-Content -LiteralPath $install -Raw -Encoding UTF8 | ConvertFrom-Json).binary
+        if ($binary) { return $binary }
+    }
+    Join-Path $HOME ".archon/bin/$(if ($IsWindows) { 'archon.exe' } else { 'archon' })"
 }
 
 function Get-CodexExecutable {
     if ($env:CODEX_BIN_PATH) { return $env:CODEX_BIN_PATH }
-    $command = Get-Command codex.exe -ErrorAction SilentlyContinue
-    if ($command) { return $command.Source }
-    if (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue) {
+    $found = Find-ArchonApplication 'codex'
+    if ($found) { return $found }
+    # Archon's own fallback location for the Codex binary.
+    $vendor = Join-Path $HOME ".archon/vendor/codex/$(if ($IsWindows) { 'codex.exe' } else { 'codex' })"
+    if (Test-Path -LiteralPath $vendor -PathType Leaf) { return $vendor }
+    if ($IsWindows -and (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue)) {
         $app = Get-AppxPackage -Name OpenAI.Codex -ErrorAction SilentlyContinue
         if ($app) { return Join-Path $app.InstallLocation 'app\resources\codex.exe' }
     }
+}
+
+function Get-ClaudeExecutable {
+    if ($env:CLAUDE_BIN_PATH) { return $env:CLAUDE_BIN_PATH }
+    $found = Find-ArchonApplication 'claude'
+    if ($found) { return $found }
+    # Where Claude Code's native installer puts it.
+    $local = Join-Path $HOME ".local/bin/$(if ($IsWindows) { 'claude.exe' } else { 'claude' })"
+    if (Test-Path -LiteralPath $local -PathType Leaf) { return $local }
 }
 
 # Returns $null when Archon has no record of the run for this workspace.
@@ -41,16 +70,14 @@ function Find-ArchonSessionId($RunNode, $Binding) {
     if ($ids.Count -eq 1) { $ids[0] }
 }
 
-# Use the same Windows argument quoting with Windows PowerShell and PowerShell 7.
+# ArgumentList passes each argument intact on every platform; .NET quotes it for Windows.
 # The prompt goes over UTF-8 stdin, so its text cannot become command arguments.
 function Invoke-ArchonProviderProcess([string]$Provider, [string]$Executable, [string[]]$Arguments,
     [string]$Prompt, [string]$Workspace) {
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $Executable
     $info.WorkingDirectory = $Workspace
-    $info.Arguments = ($Arguments | ForEach-Object {
-        '"' + [regex]::Replace([regex]::Replace($_, '(\\*)"', '$1$1\"'), '(\\+)$', '$1$1') + '"'
-    }) -join ' '
+    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true
@@ -133,12 +160,15 @@ function Invoke-ArchonSessionTurn {
         $tokens = @{
             input = $usage.input_tokens
             cacheRead = $usage.cached_input_tokens
+            # Missing from older Codex releases, which then show it as not reported.
+            cacheWrite = $usage.cache_write_input_tokens
             output = $usage.output_tokens
             cacheReadOutput = $usage.cached_output_tokens
         }
     } elseif ($Provider -ceq 'claude') {
         $claude = $ClaudeExecutable
-        if (!$claude) { $claude = (Get-Command claude.exe).Source }
+        if (!$claude) { $claude = Get-ClaudeExecutable }
+        if (!$claude) { throw 'Claude Code is not installed.' }
         $arguments = @('--print', '--resume', $SessionId.ToString(), '--output-format', 'json', '--json-schema', $Schema,
             '--model', $Model, '--effort', $Effort, '--setting-sources', 'project,user',
             '--permission-mode', 'bypassPermissions')

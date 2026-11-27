@@ -90,7 +90,7 @@ nodes:
     # implementer turn can take longer.
     timeout: 3600000
     bash: |
-      powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$INPUTS_CONTINUE_RUNNER" -ArtifactDirectory "$ARTIFACTS_DIR"
+      pwsh -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$INPUTS_CONTINUE_RUNNER" -ArtifactDirectory "$ARTIFACTS_DIR"
     output_format:
       type: object
       additionalProperties: false
@@ -204,7 +204,7 @@ nodes:
     # A reviewer turn in a bash step, so it needs more than Archon's 5-minute bash default.
     timeout: &cross_check_timeout 1800000
     bash: |
-      powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$INPUTS_CROSS_CHECK_RUNNER" -Reviewer a -ArtifactDirectory "$ARTIFACTS_DIR"
+      pwsh -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$INPUTS_CROSS_CHECK_RUNNER" -Reviewer a -ArtifactDirectory "$ARTIFACTS_DIR"
     output_format: &cross_check_schema
       type: object
       additionalProperties: false
@@ -227,5 +227,5 @@ nodes:
     depends_on: [review_a, review_b]
     timeout: *cross_check_timeout
     bash: |
-      powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$INPUTS_CROSS_CHECK_RUNNER" -Reviewer b -ArtifactDirectory "$ARTIFACTS_DIR"
+      pwsh -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$INPUTS_CROSS_CHECK_RUNNER" -Reviewer b -ArtifactDirectory "$ARTIFACTS_DIR"
     output_format: *cross_check_schema
