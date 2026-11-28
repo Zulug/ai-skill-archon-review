@@ -18,7 +18,10 @@ inputs:
   # How to find the changes under review with this workspace's version control.
   vcs_guide:
     required: true
-  # How the Claude reviewer reviews; empty means its own review, as for review_a.
+  # How each reviewer reviews; empty means its own review. The launcher has the Codex reviewer
+  # use its bundled review-agent skill, and in git the Claude reviewer its code-review skill.
+  codex_review_method:
+    default: ''
   claude_review_method:
     default: ''
   # What both reviewers check and how they set priorities. The cross-checks continue the
@@ -33,8 +36,26 @@ inputs:
       fixed before human review, such as a bug in normal use or any violation of the
       project's coding guidelines or instruction files. P2: should be fixed, such as a
       bug in an edge case or a maintainability problem. P3: optional, such as a minor
-      improvement the guidelines do not require. Report a problem that existed before
-      the change only if the change makes it reachable or worse.
+      improvement the guidelines do not require. Report a finding only when all of
+      these hold: the change introduced it, or makes a problem that existed before
+      reachable or worse; it affects correctness, security, performance, or
+      maintainability in a meaningful way, violates the guidelines, or is a stray
+      change; it is discrete and actionable; the affected scenario or call path can be
+      shown from the code; and the author would probably fix it once told. A stray
+      change is a file unrelated to the request, leftover debug code, a temporary or
+      generated file, or rewording or reformatting of code the request does not
+      otherwise touch. Functionality that serves the request is not stray because the
+      request does not name it. Stray changes are P2, or P1 when they violate the
+      guidelines. Do not report speculative concerns or behavior changes the request
+      asks for.
+  # How every agent finds instruction files and searches the workspace, which can be very
+  # large. The continue step and the cross-checks resume these sessions, so it still applies.
+  search_rules:
+    default: >-
+      Look for the project's instruction files, such as AGENTS.md and CLAUDE.md, only
+      in the workspace root and in the folders of the files the change touches and
+      their parent folders. Never list every file in the workspace. Search for
+      specific names or text, limited to the folders that can contain them.
   cross_check_runner:
     required: true
 nodes:
@@ -63,6 +84,11 @@ nodes:
       most reasonable reading, implement it, and record it in assumptions. If
       you find such a blocker after you have started editing, stop, keep your
       edits, return blocked, and name the files you changed in the summary.
+
+      Change only what the request needs. Do not edit unrelated code, reword or
+      reformat code the request does not otherwise touch, or leave debug code,
+      temporary files, or generated files in the workspace.
+      $INPUTS.search_rules
 
       Leave every change uncommitted in this workspace. Do not commit, check
       in, stash, shelve, push, create or switch branches, or change the
@@ -125,8 +151,10 @@ nodes:
 
       Discover the changes yourself with the workspace's version control CLI.
       $INPUTS.vcs_guide
+      $INPUTS.codex_review_method
       Check callers, tests, and references as needed, staying within the
       changes under review and their impact.
+      $INPUTS.search_rules
 
       You are a read-only reviewer. Do not create, modify, move, or delete
       files, even temporary files, and do not change version control state.
@@ -135,9 +163,13 @@ nodes:
 
       $INPUTS.review_rules
 
-      Report actionable findings only, each with an ID, workspace-relative
-      file and line, evidence, impact, proposed fix, and priority P0–P3.
-      Return an empty findings array if appropriate.
+      Go through the whole change; do not stop after the first issue. For each
+      finding give an ID; the workspace-relative file and the smallest line
+      range that shows the problem, within the changed lines where possible;
+      evidence: the triggering input or call path, the expected behavior, and
+      the actual behavior, shown from the code; the impact; the proposed fix;
+      and the priority P0–P3. Do not invent a finding to fill the result;
+      return an empty findings array when nothing qualifies.
     output_format: &review_schema
       type: object
       additionalProperties: false
@@ -186,6 +218,7 @@ nodes:
       $INPUTS.claude_review_method
       Check callers, tests, and references as needed, staying within the
       changes under review and their impact.
+      $INPUTS.search_rules
 
       You are a read-only reviewer. Do not create, modify, move, or delete
       files, even temporary files, and do not change version control state.
@@ -194,9 +227,13 @@ nodes:
 
       $INPUTS.review_rules
 
-      Report actionable findings only, each with an ID, workspace-relative
-      file and line, evidence, impact, proposed fix, and priority P0–P3.
-      Return an empty findings array if appropriate.
+      Go through the whole change; do not stop after the first issue. For each
+      finding give an ID; the workspace-relative file and the smallest line
+      range that shows the problem, within the changed lines where possible;
+      evidence: the triggering input or call path, the expected behavior, and
+      the actual behavior, shown from the code; the impact; the proposed fix;
+      and the priority P0–P3. Do not invent a finding to fill the result;
+      return an empty findings array when nothing qualifies.
     output_format: *review_schema
 
   - id: cross_check_a

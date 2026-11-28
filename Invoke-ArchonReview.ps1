@@ -61,6 +61,15 @@ if (Test-Path -LiteralPath (Join-Path $root '.plastic') -PathType Container) {
         'Set priorities with the scale below, not its own labels: a nit that violates the project''s ' +
         'guidelines or instruction files is P1, and other nits are P3.'
 }
+# Codex's bundled review-agent skill does not depend on the version control system, but it is
+# loaded only when named. The reviewer finds the changes with the guide above, not the
+# skill's git commands, and the rules below override its filter and priorities.
+$codexReviewMethod = 'Run the $review-agent skill on exactly these changes, finding them with the ' +
+    'commands above instead of the git commands in the skill. Use its findings as your review: verify ' +
+    'each one, drop any you can show to be false, and add only missed issues you can support with ' +
+    'evidence. Where the rules below differ from the skill, follow the rules below: a violation of the ' +
+    'project''s guidelines or instruction files is a finding even when the skill would call it a style ' +
+    'nit, and priorities follow the scale below, not the skill''s definitions.'
 
 $archon = Get-ArchonExecutable
 if (-not (Test-Path -LiteralPath $archon -PathType Leaf)) { throw 'Archon is not installed.' }
@@ -138,6 +147,7 @@ try {
     # The workflow definition stays in the skill, so the workspace gets no .archon folder.
     $inputs = @('--input', "feature=$Feature", '--input', "mode=$mode", '--input', "vcs_guide=$vcsGuide",
         '--input', "cross_check_runner=$crossCheckRunner")
+    $inputs += @('--input', "codex_review_method=$codexReviewMethod")
     if ($claudeReviewMethod) { $inputs += @('--input', "claude_review_method=$claudeReviewMethod") }
     if ($implementerSession) {
         $inputs += @('--input', "corrections=$Corrections", '--input', "implementer_session=$implementerSession",
