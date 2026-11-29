@@ -32,9 +32,9 @@ function Invoke-Git([string[]]$Arguments) {
 # Check Plastic first: a Plastic workspace can also contain an empty .git folder.
 if (Test-Path -LiteralPath (Join-Path $root '.plastic') -PathType Container) {
     if ($Base) { throw 'Use -Base only in a git repository.' }
-    $vcsGuide = 'This is a Plastic SCM workspace; review its pending changes. List them with ' +
-        'cm status --all --xml. Use cm cat to read base revisions and compare them with the current files ' +
-        'in memory. Do not use cm diff with a workspace file path, because it opens a graphical diff.'
+    $vcsGuide = 'This is a Plastic SCM workspace. Review every pending change, including added, moved, ' +
+        'and deleted files. Do not use cm diff with a workspace file path because it opens a graphical diff. ' +
+        'cm cat reads base revisions.'
 } else {
     $topLevel = Invoke-Git @('rev-parse', '--show-toplevel')
     if (-not $topLevel -or [IO.Path]::GetFullPath($topLevel).TrimEnd('\') -ine $root.TrimEnd('\')) {
@@ -44,18 +44,19 @@ if (Test-Path -LiteralPath (Join-Path $root '.plastic') -PathType Container) {
         if ($Base.StartsWith('-')) { throw "Use a revision name for -Base. Base=$Base" }
         $mergeBase = Invoke-Git @('merge-base', 'HEAD', $Base)
         if (-not $mergeBase) { throw "The base revision has no merge base with HEAD. Base=$Base" }
-        $vcsGuide = "This is a git repository; review every change since its merge base $mergeBase with $Base, " +
-            "committed and uncommitted. git --no-pager diff $mergeBase shows tracked changes against it, " +
-            "git --no-pager log $mergeBase..HEAD lists the commits, and git status --porcelain -uall shows " +
-            "untracked files. Use git show ${mergeBase}:<path> for base versions."
+        $vcsGuide = "This is a git repository. Review every change since merge base $mergeBase with $Base, " +
+            'committed and uncommitted, including untracked files, changes inside submodules, and submodule ' +
+            'commits since the pointer recorded at the merge base.'
     } else {
-        $vcsGuide = 'This is a git repository; review its uncommitted changes. git status --porcelain -uall ' +
-            'lists them, including untracked files, and git --no-pager diff HEAD shows the tracked changes. ' +
-            'Use git show HEAD:<path> for base versions.'
+        $vcsGuide = 'This is a git repository. Review every uncommitted change against HEAD: tracked edits, ' +
+            'untracked files, and changes inside submodules, including new files there.'
     }
+    $vcsGuide += ' Plain git diff omits untracked files, and git status and git diff show a changed submodule ' +
+        'as a single line.'
     # Claude Code's code-review skill works from git, so Plastic keeps the plain review.
     $claudeReviewMethod = 'Run the code-review skill at level high on exactly these changes, choosing its ' +
-        'target to match them. Do not pass --fix or --comment. Use its findings as your review: verify each ' +
+        'target to match the scope above rather than its default comparison of the branch against its ' +
+        'remote. Do not pass --fix or --comment. Use its findings as your review: verify each ' +
         'one, drop any you can show to be false, and add only missed issues you can support with evidence. ' +
         'Set priorities with the scale below, not its own labels: a nit that violates the project''s ' +
         'guidelines or instruction files is P1, and other nits are P3.'

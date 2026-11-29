@@ -15,7 +15,7 @@ inputs:
     default: ''
   continue_runner:
     default: ''
-  # How to find the changes under review with this workspace's version control.
+  # Which changes are under review and the version-control pitfalls in finding them.
   vcs_guide:
     required: true
   # How the Claude reviewer reviews; empty means its own review, as for review_a.
