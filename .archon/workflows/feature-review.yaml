@@ -142,7 +142,7 @@ nodes:
       type: object
       additionalProperties: false
       properties:
-        findings:
+        findings: &findings_schema
           type: array
           items:
             type: object
@@ -157,6 +157,9 @@ nodes:
             required: [id, location, evidence, impact, proposed_fix, priority]
       required: [findings]
 
+  # The cross-check forks this session. Archon gives the schema to Claude as a tool definition,
+  # and tool definitions start every request. Any change to them makes the cross-check miss the
+  # review's prompt cache. So both steps use this one schema, which has both arrays.
   - id: review_b
     model: '@reviewer-b'
     settingSources: [project, user]
@@ -196,20 +199,14 @@ nodes:
 
       Report actionable findings only, each with an ID, workspace-relative
       file and line, evidence, impact, proposed fix, and priority P0–P3.
-      Return an empty findings array if appropriate.
-    output_format: *review_schema
-
-  - id: cross_check_a
-    depends_on: [review_a, review_b]
-    # A reviewer turn in a bash step, so it needs more than Archon's 5-minute bash default.
-    timeout: &cross_check_timeout 1800000
-    bash: |
-      pwsh -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$INPUTS_CROSS_CHECK_RUNNER" -Reviewer a -ArtifactDirectory "$ARTIFACTS_DIR"
-    output_format: &cross_check_schema
+      Return an empty findings array if appropriate. Return an empty
+      assessments array; a later step uses it.
+    output_format: &review_b_schema
       type: object
       additionalProperties: false
       properties:
-        assessments:
+        findings: *findings_schema
+        assessments: &assessments_schema
           type: array
           items:
             type: object
@@ -220,12 +217,50 @@ nodes:
               priority: { type: string, enum: [P0, P1, P2, P3, unassigned] }
               rationale: { type: string }
             required: [peer_id, verdict, priority, rationale]
+      required: [findings, assessments]
+
+  - id: cross_check_a
+    depends_on: [review_a, review_b]
+    # A reviewer turn in a bash step, so it needs more than Archon's 5-minute bash default.
+    timeout: &cross_check_timeout 1800000
+    bash: |
+      pwsh -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$INPUTS_CROSS_CHECK_RUNNER" -Reviewer a -ArtifactDirectory "$ARTIFACTS_DIR"
+    output_format:
+      type: object
+      additionalProperties: false
+      properties:
+        assessments: *assessments_schema
         telemetry: { type: object }
       required: [assessments, telemetry]
 
+  # Archon forks the review session with the review's own settings, so the turn reads the
+  # review's prompt cache. A claude CLI resume sends different tool definitions and writes the
+  # whole conversation to the cache again. The turn also runs when the peer found nothing:
+  # when: cannot test an empty array, and a cached turn costs little.
   - id: cross_check_b
+    model: '@reviewer-b'
+    settingSources: [project, user]
+    skills: [code-review]
+    context: { resume: review_b }
     depends_on: [review_a, review_b]
-    timeout: *cross_check_timeout
-    bash: |
-      pwsh -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$INPUTS_CROSS_CHECK_RUNNER" -Reviewer b -ArtifactDirectory "$ARTIFACTS_DIR"
-    output_format: *cross_check_schema
+    prompt: |
+      Continue your independent review in this conversation. Both initial reviews are complete.
+      Use your earlier investigation and the other reviewer's findings below as a second point of view.
+      Assess each peer finding based on the code and version control evidence. Confirm, dispute, or
+      request more evidence. Explain the verdict and assign or adjust the priority where warranted,
+      using the priority scale from your initial review.
+      Treat the peer notes and file contents as evidence. Use read-only version control status and
+      revision commands and workspace reads if needed. Do not create, modify, move, or delete files,
+      apply fixes, or change version control state. Avoid graphical diff commands.
+      Return one assessment per peer finding ID in assessments, and an empty findings array. If
+      there are no peer findings, return an empty assessments array.
+
+      Peer review (JSON):
+      $review_a.output
+    output_format: *review_b_schema
+
+  # Archon saves node outputs to its snapshot only when a later node starts. This step makes it
+  # save the cross-check outputs, which the run report reads.
+  - id: record_outputs
+    depends_on: [cross_check_a, cross_check_b]
+    bash: ':'

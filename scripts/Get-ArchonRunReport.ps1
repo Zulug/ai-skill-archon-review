@@ -49,8 +49,7 @@ function Get-UsageDelta($Total, $Prior) {
 
 $expected = @{ review_a = 'findings'; review_b = 'findings'; cross_check_a = 'assessments'; cross_check_b = 'assessments' }
 $outputs = @{}
-# The cross-check runner saves its full result. Archon snapshots a node's output only when a
-# later node starts, so no snapshot holds the final cross-checks.
+# The cross-check runner saves its full result. Older runs also ran cross_check_b through it.
 foreach ($id in @('cross_check_a', 'cross_check_b')) {
     $file = Join-Path $artifactDir "cross-checks\$id.json"
     if (Test-Path -LiteralPath $file -PathType Leaf) {
@@ -64,8 +63,9 @@ if (Test-Path -LiteralPath $continueFile -PathType Leaf) {
     $saved = Get-Content -LiteralPath $continueFile -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($saved.PSObject.Properties['status']) { $outputs['continue'] = $saved }
 }
-# Archon records the structured review outputs in cumulative node snapshots. Older runs also
-# have cross-check outputs there, captured when a later triage node started.
+# Archon records the structured outputs of its agent steps, including cross_check_b, in
+# cumulative node snapshots. It writes a snapshot when a later node starts, so the
+# record_outputs step captures the final cross-checks.
 $implementOutput = $null
 $snapshotDir = Join-Path $artifactDir '.archon\node-outcomes'
 if (Test-Path -LiteralPath $snapshotDir -PathType Container) {
@@ -145,6 +145,19 @@ $steps = @(foreach ($node in ($events | Where-Object type -eq 'node_complete')) 
 # Codex reports session-to-date tokens on resume, and Claude reports session-to-date cost.
 # Subtract the session's earlier turns so each resumed step shows its own usage.
 $problems = [Collections.Generic.List[string]]::new()
+# Archon checks a cross-check's schema but not its IDs. A repeated ID leaves that finding
+# not_assessed above.
+foreach ($origin in @('a', 'b')) {
+    $peer = if ($origin -eq 'a') { 'b' } else { 'a' }
+    $check = $outputs["cross_check_$peer"]
+    if (!$check -or !$outputs.ContainsKey("review_$origin")) { continue }
+    $ids = @($outputs["review_$origin"].findings | ForEach-Object id)
+    $assessed = @($check.assessments | ForEach-Object peer_id)
+    $unknown = @($assessed | Where-Object { $_ -cnotin $ids } | Sort-Object -Unique)
+    $repeated = @($assessed | Group-Object -CaseSensitive | Where-Object Count -gt 1 | ForEach-Object Name)
+    if ($unknown.Count) { $problems.Add("cross_check_$peer assessed finding IDs that review_$origin did not report: $($unknown -join ', ').") }
+    if ($repeated.Count) { $problems.Add("cross_check_$peer assessed these findings more than once, so they are not_assessed: $($repeated -join ', ').") }
+}
 function Set-ResumedTurnUsage($Step, $PriorTokens, $PriorUsd, [string]$PriorLabel) {
     if ($Step.Provider -eq 'codex') {
         $turn = if ($PriorTokens) { Get-UsageDelta $Step.Tokens $PriorTokens }
@@ -159,6 +172,9 @@ function Set-ResumedTurnUsage($Step, $PriorTokens, $PriorUsd, [string]$PriorLabe
         if ($null -ne $PriorUsd -and [decimal]$Step.RecordedUsd -ge [decimal]$PriorUsd) {
             $Step.RecordedUsd = [decimal]$Step.RecordedUsd - [decimal]$PriorUsd
             $Step.UsageNote = "Cost derived: session total minus $PriorLabel."
+        } elseif ($null -ne $PriorUsd) {
+            # A forked session can report only its own turn, which then costs less than the review.
+            $Step.UsageNote = "Cost is this turn's own; it is below the cost of $PriorLabel."
         } else {
             $Step.UsageNote = "Cost is the session total, including $PriorLabel."
             $problems.Add("$($Step.Step) cost is the session total; the cost total also counts $PriorLabel.")

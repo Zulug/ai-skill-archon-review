@@ -19,7 +19,7 @@ A run uses the installed copy's workflow, `models.yaml`, and scripts, even when 
 
 ## PowerShell compatibility
 
-`Invoke-ArchonReview.ps1` requires PowerShell 7.3 or later. Every script that a workflow bash node runs through `powershell.exe`, and every script it calls or dot-sources, must also run under Windows PowerShell 5.1. Today that means `scripts/Resume-ArchonImplementer.ps1` (the `continue` node), `scripts/Resume-ArchonReviewer.ps1` (the `cross_check_a` and `cross_check_b` nodes), and `scripts/ArchonSession.ps1`, which both runners dot-source.
+`Invoke-ArchonReview.ps1` requires PowerShell 7.3 or later. Every script that a workflow bash node runs through `powershell.exe`, and every script it calls or dot-sources, must also run under Windows PowerShell 5.1. Today that means `scripts/Resume-ArchonImplementer.ps1` (the `continue` node), `scripts/Resume-ArchonReviewer.ps1` (the `cross_check_a` node), and `scripts/ArchonSession.ps1`, which both runners dot-source.
 
 ## Report contract with implement-ticket
 
