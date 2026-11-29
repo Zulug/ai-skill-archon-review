@@ -2,24 +2,45 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Transcript,
-    # Archon finds the run record only from the workspace it ran in.
+    # Use the workspace the run started in.
     [string]$Workspace = (Get-Location).Path
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ArchonSession.ps1')
 $log = Get-Item -LiteralPath $Transcript
-$events = @(Get-Content -LiteralPath $log.FullName -Encoding UTF8 | ForEach-Object {
-    if (-not [string]::IsNullOrWhiteSpace($_)) { ConvertFrom-Json -InputObject $_ }
+$lines = @(Get-Content -LiteralPath $log.FullName -Encoding UTF8)
+$start = $null
+$truncated = $false
+$events = @(for ($i = 0; $i -lt $lines.Count; $i++) {
+    if ([string]::IsNullOrWhiteSpace($lines[$i])) { continue }
+    try {
+        $event = ConvertFrom-Json -InputObject $lines[$i]
+    } catch {
+        if ($start.runner -ceq 'powershell' -and $i -eq $lines.Count - 1) {
+            $truncated = $true
+            break
+        }
+        throw
+    }
+    if (!$start -and $event.type -ceq 'workflow_start') { $start = $event }
+    $event
 })
-$start = $events | Where-Object type -eq 'workflow_start' | Select-Object -First 1
 if (-not $start -or $start.workflow_name -ne 'feature-review') {
     throw 'Use the JSONL transcript of a feature-review run.'
 }
 $runId = [guid]::Empty
 if (-not [guid]::TryParse($start.workflow_id, [ref]$runId)) { throw 'The Archon run ID is missing or invalid.' }
 $done = $events | Where-Object type -eq 'workflow_complete' | Select-Object -Last 1
-$artifactDir = Join-Path $log.Directory.Parent.FullName "artifacts\runs\$runId"
+$native = $start.runner -ceq 'powershell'
+if ($native) {
+    if ($start.version -ne 1) { throw "Unsupported PowerShell transcript version. Version=$($start.version)" }
+    $root = (Get-Item -LiteralPath $Workspace).FullName
+    $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    if (![string]::Equals($root, $start.workspace, $comparison)) {
+        throw "The run belongs to a different workspace. Workspace=$($start.workspace)"
+    }
+}
 
 # Providers bill each kind of token at its own rate, so the report keeps them apart and gives no
 # combined input figure. The raw input count includes cache reads and cache writes; uncached
@@ -49,51 +70,54 @@ function Get-UsageDelta($Total, $Prior) {
 
 $expected = @{ review_a = 'findings'; review_b = 'findings'; cross_check_a = 'assessments'; cross_check_b = 'assessments' }
 $outputs = @{}
-# Older runs ran cross-checks through a script that saved its full result here.
-foreach ($id in @('cross_check_a', 'cross_check_b')) {
-    $file = Join-Path $artifactDir "cross-checks\$id.json"
-    if (Test-Path -LiteralPath $file -PathType Leaf) {
-        $saved = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($saved.PSObject.Properties['assessments']) { $outputs[$id] = $saved }
-    }
-}
-# The continue step saves its full result too, because a blocked answer starts no later node.
-$continueFile = Join-Path $artifactDir 'implementer\continue.json'
-if (Test-Path -LiteralPath $continueFile -PathType Leaf) {
-    $saved = Get-Content -LiteralPath $continueFile -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($saved.PSObject.Properties['status']) { $outputs['continue'] = $saved }
-}
-# Archon records the structured outputs of its agent steps, including the cross-checks, in
-# cumulative node snapshots. It writes a snapshot when a later node starts, so the
-# record_outputs step captures the final cross-checks.
 $implementOutput = $null
-$snapshotDir = Join-Path $artifactDir '.archon\node-outcomes'
-if (Test-Path -LiteralPath $snapshotDir -PathType Container) {
-    foreach ($file in (Get-ChildItem -LiteralPath $snapshotDir -File -Filter '*.json' | Sort-Object LastWriteTimeUtc -Descending)) {
-        $snapshot = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($snapshot.run_id -ne $start.workflow_id) { continue }
-        foreach ($node in $snapshot.nodes) {
-            $id = $node.node_id
-            if ($id -eq 'implement' -and !$implementOutput -and $node.state -eq 'completed' -and
-                $node.output.PSObject.Properties['status']) {
-                $implementOutput = $node.output
-            }
-            if ($id -and $expected.ContainsKey($id) -and -not $outputs.ContainsKey($id) -and
-                $node.state -eq 'completed' -and $null -ne $node.output -and $node.output.PSObject.Properties[$expected[$id]]) {
-                $outputs[$id] = $node.output
-            }
-        }
-        if ($outputs.Count -eq $expected.Count -and $implementOutput) { break }
+if ($native) {
+    foreach ($node in $events | Where-Object type -eq 'node_complete') {
+        if ($node.output) { $outputs[$node.step] = $node.output }
     }
-}
-# A blocked run starts no node after implement, so no snapshot holds its answer. Codex sends
-# its structured answer as the step's last message.
-if (!$implementOutput) {
-    $lastMessage = ($events | Where-Object { $_.step -eq 'implement' -and $_.event.type -eq 'agent_message_chunk' } |
-        Select-Object -Last 1).event.text
-    if ($lastMessage) {
-        try { $parsed = $lastMessage | ConvertFrom-Json -ErrorAction Stop } catch { $parsed = $null }
-        if ($parsed -and $parsed.PSObject.Properties['status']) { $implementOutput = $parsed }
+    $implementOutput = $outputs['implement']
+} else {
+    $artifactDir = Join-Path $log.Directory.Parent.FullName "artifacts\runs\$runId"
+    foreach ($id in @('cross_check_a', 'cross_check_b')) {
+        $file = Join-Path $artifactDir "cross-checks\$id.json"
+        if (Test-Path -LiteralPath $file -PathType Leaf) {
+            $saved = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($saved.PSObject.Properties['assessments']) { $outputs[$id] = $saved }
+        }
+    }
+    $continueFile = Join-Path $artifactDir 'implementer\continue.json'
+    if (Test-Path -LiteralPath $continueFile -PathType Leaf) {
+        $saved = Get-Content -LiteralPath $continueFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($saved.PSObject.Properties['status']) { $outputs['continue'] = $saved }
+    }
+    # Historical Archon runs save structured outputs in cumulative node snapshots.
+    $snapshotDir = Join-Path $artifactDir '.archon\node-outcomes'
+    if (Test-Path -LiteralPath $snapshotDir -PathType Container) {
+        foreach ($file in (Get-ChildItem -LiteralPath $snapshotDir -File -Filter '*.json' | Sort-Object LastWriteTimeUtc -Descending)) {
+            $snapshot = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($snapshot.run_id -ne $start.workflow_id) { continue }
+            foreach ($node in $snapshot.nodes) {
+                $id = $node.node_id
+                if ($id -eq 'implement' -and !$implementOutput -and $node.state -eq 'completed' -and
+                    $node.output.PSObject.Properties['status']) {
+                    $implementOutput = $node.output
+                }
+                if ($id -and $expected.ContainsKey($id) -and -not $outputs.ContainsKey($id) -and
+                    $node.state -eq 'completed' -and $null -ne $node.output -and $node.output.PSObject.Properties[$expected[$id]]) {
+                    $outputs[$id] = $node.output
+                }
+            }
+            if ($outputs.Count -eq $expected.Count -and $implementOutput) { break }
+        }
+    }
+    # A blocked implementer starts no later node, so no snapshot holds its answer.
+    if (!$implementOutput) {
+        $lastMessage = ($events | Where-Object { $_.step -eq 'implement' -and $_.event.type -eq 'agent_message_chunk' } |
+            Select-Object -Last 1).event.text
+        if ($lastMessage) {
+            try { $parsed = $lastMessage | ConvertFrom-Json -ErrorAction Stop } catch { $parsed = $null }
+            if ($parsed -and $parsed.PSObject.Properties['status']) { $implementOutput = $parsed }
+        }
     }
 }
 
@@ -145,8 +169,16 @@ $steps = @(foreach ($node in ($events | Where-Object type -eq 'node_complete')) 
 # Codex reports session-to-date tokens on resume, and Claude reports session-to-date cost.
 # Subtract the session's earlier turns so each resumed step shows its own usage.
 $problems = [Collections.Generic.List[string]]::new()
-# Archon checks a cross-check's schema but not its IDs. A repeated ID leaves that finding
-# not_assessed above.
+if ($truncated) { $problems.Add('The final transcript record is incomplete. The report uses the complete records.') }
+if ($native -and !$done) {
+    $failures = @($events | Where-Object type -eq 'node_failed')
+    foreach ($failure in $failures) { $problems.Add("$($failure.step): $($failure.message)") }
+    if (!$failures.Count -and !$truncated) {
+        $failure = $events | Where-Object type -eq 'workflow_failed' | Select-Object -Last 1
+        if ($failure) { $problems.Add($failure.message) } else { $problems.Add('The run has no completion event yet.') }
+    }
+}
+# A repeated ID leaves that finding not_assessed above.
 foreach ($origin in @('a', 'b')) {
     $peer = if ($origin -eq 'a') { 'b' } else { 'a' }
     $check = $outputs["cross_check_$peer"]
@@ -198,6 +230,10 @@ foreach ($check in @($steps | Where-Object { $_.Step -like 'cross_check_*' })) {
 }
 # The continue step's earlier turns ran in earlier runs, so it recorded their usage itself.
 $continueTelemetry = $outputs['continue'].telemetry
+if ($native) {
+    $continueTelemetry = $events | Where-Object { $_.type -eq 'node_complete' -and $_.step -eq 'continue' } |
+        Select-Object -Last 1
+}
 foreach ($step in @($steps | Where-Object Step -eq 'continue')) {
     Set-ResumedTurnUsage $step (Read-TokenUsage $continueTelemetry.prior_tokens) $continueTelemetry.prior_cost_usd 'the earlier implementer turns'
 }
@@ -209,9 +245,8 @@ $missingTokenSteps = [ordered]@{}
 foreach ($field in $tokenFields) {
     $missingTokenSteps[$field] = @($steps | Where-Object { $null -eq $_.Tokens.$field } | ForEach-Object Step)
 }
-if ($done -and @($steps | Where-Object { $_.Step -like 'cross_check_*' -or $_.Step -eq 'continue' }).Count) {
-    # Archon's workflow totals omit provider turns executed by bash nodes, and can count a
-    # resumed session's earlier turns. The steps carry each turn's own usage.
+if ($native -or ($done -and @($steps | Where-Object { $_.Step -like 'cross_check_*' -or $_.Step -eq 'continue' }).Count)) {
+    # Sum the steps after adjusting resumed session usage.
     $tokenTotals = [ordered]@{}
     foreach ($field in $tokenFields) {
         $known = @($steps | ForEach-Object { $_.Tokens.$field } | Where-Object { $null -ne $_ })
@@ -235,6 +270,7 @@ $implementNode = $events | Where-Object { $_.type -eq 'node_complete' -and $_.st
 if ($implementNode) {
     $root = (Get-Item -LiteralPath $Workspace).FullName
     $continued = $implementNode.step -eq 'continue'
+    $legacyContinue = $continued -and !$native
     if ($continued) { $implementOutput = $outputs['continue'] }
     $binding = $implementNode.execution.binding
     # A blocked implementer skips the review; the user answers its questions by rerunning.
@@ -244,14 +280,14 @@ if ($implementNode) {
         Summary = $implementOutput.summary
         Assumptions = @($implementOutput.assumptions | Where-Object { $_ })
         Questions = @($implementOutput.questions | Where-Object { $_ })
-        Provider = if ($continued) { $continueTelemetry.provider } else { $binding.provider }
-        Model = if ($continued) { $continueTelemetry.model } else { $binding.model.requested }
-        Effort = if ($continued) { $continueTelemetry.effort } else { $binding.effort }
-        SessionId = $(if ($continued) { $continueTelemetry.session_id })
+        Provider = if ($legacyContinue) { $continueTelemetry.provider } else { $binding.provider }
+        Model = if ($legacyContinue) { $continueTelemetry.model } else { $binding.model.requested }
+        Effort = if ($legacyContinue) { $continueTelemetry.effort } else { $binding.effort }
+        SessionId = $(if ($native) { $implementNode.session_id } elseif ($continued) { $continueTelemetry.session_id })
         # Usage to date of the whole session, which a later continuation subtracts from its own.
         SessionUsage = [pscustomobject]@{
-            Tokens = if ($continued) { $continueTelemetry.tokens } else { $implementNode.tokens }
-            CostUsd = if ($continued) { $continueTelemetry.cost_usd } else { $implementNode.cost_usd }
+            Tokens = if ($legacyContinue) { $continueTelemetry.tokens } else { $implementNode.tokens }
+            CostUsd = if ($legacyContinue) { $continueTelemetry.cost_usd } else { $implementNode.cost_usd }
         }
         ResumeCommand = $null
         # The shell ResumeCommand is written for: powershell on Windows, bash (or zsh) elsewhere.
@@ -259,7 +295,7 @@ if ($implementNode) {
         Note = $null
     }
     if (!$implementOutput) { $problems.Add('The implementer''s answer is missing, so its status is unknown.') }
-    if (!$continued) {
+    if (!$native -and !$continued) {
         $run = Get-ArchonRunRecord $runId $root
         if (!$run) {
             $implementer.Note = "Archon has no record of this run for the workspace. Workspace=$root"
@@ -288,7 +324,15 @@ if ($implementNode) {
         } elseif ($implementer.Provider -eq 'claude') {
             # Claude finds a session from the directory it ran in. Plan mode keeps it read-only.
             $cd = if ($IsWindows) { "Set-Location -LiteralPath $quotedRoot;" } else { "cd $quotedRoot &&" }
-            $command = "$cd claude --resume $($implementer.SessionId) --permission-mode plan"
+            $claude = 'claude'
+            if ($native) {
+                $claudePath = Get-ClaudeExecutable
+                if ($claudePath) {
+                    $call = if ($IsWindows) { '& ' } else { '' }
+                    $claude = "$call$(Format-ShellLiteral $claudePath)"
+                }
+            }
+            $command = "$cd $claude --resume $($implementer.SessionId) --permission-mode plan"
             if ($implementer.Model) { $command += " --model $($implementer.Model)" }
             if ($implementer.Effort) { $command += " --effort $($implementer.Effort)" }
         } else {

@@ -1,6 +1,3 @@
-# PowerShell 7.3 passes native command arguments intact on Windows, macOS, and Linux. Windows
-# PowerShell strips quotes from them, which would corrupt the feature, corrections, and
-# implementer session inputs passed to Archon.
 #Requires -Version 7.3
 [CmdletBinding(DefaultParameterSetName = 'Implement')]
 param(
@@ -16,11 +13,11 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Continue')][string]$ContinueFrom,
     [Parameter(Mandatory, ParameterSetName = 'Continue')][string]$Corrections,
     # Git only: also review commits since the branch split from this revision, such as main.
-    [string]$Base
+    [string]$Base,
+    [string]$EvidenceRoot = (Join-Path $HOME '.archon-review/runs')
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'scripts\ArchonSession.ps1')
 $root = (Get-Item -LiteralPath $Workspace).FullName
 
 # Windows PowerShell turns native stderr into errors under 'Stop', so probe git leniently.
@@ -56,90 +53,25 @@ if (Test-Path -LiteralPath (Join-Path $root '.plastic') -PathType Container) {
         'as a single line.'
 }
 
-$archon = Get-ArchonExecutable
-if (-not (Test-Path -LiteralPath $archon -PathType Leaf)) { throw 'Archon is not installed.' }
-
 if ([string]::IsNullOrWhiteSpace($Feature)) {
     if (-not $ReviewPending) { throw 'Supply a feature description.' }
     $Feature = if ($Base) { "Review the changes since $Base for actionable issues." }
         else { 'Review the existing uncommitted changes for actionable issues.' }
 }
 $mode = switch ($PSCmdlet.ParameterSetName) { 'Review' { 'review' } 'Continue' { 'continue' } default { 'implement' } }
-$settings = Join-Path $PSScriptRoot 'models.yaml'
-
-# The continuation resumes the session with the provider, model, and effort the earlier run
-# recorded, so a models.yaml change after that run does not switch the implementer.
-$implementerSession = $null
+$sourceImplementer = $null
 if ($mode -eq 'continue') {
     if ([string]::IsNullOrWhiteSpace($Corrections)) { throw 'Supply the corrections for the implementer.' }
     $source = & (Join-Path $PSScriptRoot 'scripts\Get-ArchonRunReport.ps1') -Transcript $ContinueFrom -Workspace $root |
         ConvertFrom-Json
     $sourceImplementer = $source.Implementer
     if (-not $source.Completed) { throw "The earlier run has not completed. RunId=$($source.RunId)" }
-    if (-not $sourceImplementer.SessionId -or -not $sourceImplementer.Provider) {
+    if (-not $sourceImplementer.SessionId -or -not $sourceImplementer.Provider -or
+        -not $sourceImplementer.Model -or -not $sourceImplementer.Effort) {
         throw "The earlier run has no implementer session to continue. RunId=$($source.RunId), Note=$($sourceImplementer.Note)"
     }
-    $implementerSession = ConvertTo-Json -Compress -Depth 6 -InputObject @{
-        provider = $sourceImplementer.Provider
-        model = $sourceImplementer.Model
-        effort = $sourceImplementer.Effort
-        session_id = $sourceImplementer.SessionId
-        prior_tokens = $sourceImplementer.SessionUsage.Tokens
-        prior_cost_usd = $sourceImplementer.SessionUsage.CostUsd
-    }
 }
 
-# Stop before any agent runs when a provider this run uses cannot be found; the continue runner
-# resumes sessions with these same executables.
-$providers = @([regex]::Matches((Get-Content -LiteralPath $settings -Raw -Encoding UTF8), 'provider:\s*([\w-]+)') |
-    ForEach-Object { $_.Groups[1].Value })
-if ($implementerSession) { $providers += $sourceImplementer.Provider }
-$codex = Get-CodexExecutable
-$claude = Get-ClaudeExecutable
-if ('codex' -in $providers -and !$codex) {
-    throw 'Codex is not installed. Install the Codex CLI or set CODEX_BIN_PATH.'
-}
-if ('claude' -in $providers -and !$claude) {
-    # Archon also accepts the path from its config, and records it for the runners.
-    $configured = @((Join-Path $HOME '.archon/config.yaml'), (Join-Path $root '.archon/config.yaml')) | Where-Object {
-        (Test-Path -LiteralPath $_ -PathType Leaf) -and
-        (Get-Content -LiteralPath $_ -Raw -Encoding UTF8) -match '(?m)^\s*claudeBinaryPath:\s*\S'
-    }
-    if (!$configured) { throw 'Claude Code is not installed. Install the Claude Code CLI or set CLAUDE_BIN_PATH.' }
-}
-
-$priorCodex = $env:CODEX_BIN_PATH
-$priorClaude = $env:CLAUDE_BIN_PATH
-$priorBytecode = $env:PYTHONDONTWRITEBYTECODE
-$priorPath = $env:PATH
-try {
-    # Agents that run Python to check code would leave __pycache__ folders in the workspace,
-    # including the read-only reviewers. Every agent Archon starts inherits this.
-    $env:PYTHONDONTWRITEBYTECODE = '1'
-    # Compiled Archon builds find the provider CLIs only through these variables or their config.
-    if (-not $priorCodex -and $codex) { $env:CODEX_BIN_PATH = $codex }
-    if (-not $priorClaude -and $claude) { $env:CLAUDE_BIN_PATH = $claude }
-    # On Windows, Archon runs bash nodes with Git Bash.
-    if ($IsWindows) {
-        $git = (Get-Command git.exe -ErrorAction Stop).Source
-        $gitBin = Join-Path (Split-Path (Split-Path $git)) 'bin'
-        if (Test-Path -LiteralPath (Join-Path $gitBin 'bash.exe')) {
-            $env:PATH = "$gitBin$([IO.Path]::PathSeparator)$priorPath"
-        }
-    }
-
-    # The workflow definition stays in the skill, so the workspace gets no .archon folder.
-    $inputs = @('--input', "feature=$Feature", '--input', "mode=$mode", '--input', "vcs_guide=$vcsGuide")
-    if ($implementerSession) {
-        $inputs += @('--input', "corrections=$Corrections", '--input', "implementer_session=$implementerSession",
-            '--input', "continue_runner=$(Join-Path $PSScriptRoot 'scripts\Resume-ArchonImplementer.ps1')")
-    }
-    & $archon workflow run feature-review --folder --cwd $root --config $settings `
-        --workflow-source $PSScriptRoot @inputs
-    if ($LASTEXITCODE -ne 0) { throw 'The Archon workflow failed. Inspect the run before continuing.' }
-} finally {
-    $env:CODEX_BIN_PATH = $priorCodex
-    $env:CLAUDE_BIN_PATH = $priorClaude
-    $env:PYTHONDONTWRITEBYTECODE = $priorBytecode
-    $env:PATH = $priorPath
-}
+& (Join-Path $PSScriptRoot 'scripts/Invoke-FeatureReview.ps1') -Workspace $root -Mode $mode `
+    -Feature $Feature -VcsGuide $vcsGuide -Corrections $Corrections -SourceImplementer $sourceImplementer `
+    -ContinueFrom $ContinueFrom -EvidenceRoot $EvidenceRoot

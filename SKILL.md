@@ -1,11 +1,11 @@
 ---
 name: archon-review
-description: Run the unified Archon implementation and Codex–Claude review pipeline in the current Plastic workspace or git repository, or summarize a completed run. Report the response timeline, token and cost breakdown, and findings triaged by the cross-check verdicts. Use for requests to run or report on this specific pipeline.
+description: Run the PowerShell implementation and Codex–Claude review pipeline in the current Plastic workspace or git repository, or summarize a completed run. Report the response timeline, token and cost breakdown, and findings triaged by the cross-check verdicts. Use for requests to run or report on this specific pipeline.
 ---
 
 # Archon review
 
-Use [Invoke-ArchonReview.ps1](Invoke-ArchonReview.ps1), which runs the [feature-review](.archon/workflows/feature-review.yaml) Archon workflow in place. It supports Plastic SCM workspaces and git repositories. The workflow leaves changes uncommitted for the user to commit or check in. A request to run the pipeline or an explicit skill invocation with a feature or finding authorizes a run. For a report on a previous run, use its existing transcript.
+Use [Invoke-ArchonReview.ps1](Invoke-ArchonReview.ps1) to run the pipeline in place. PowerShell calls the provider CLIs directly. It supports Plastic SCM workspaces and git repositories. The pipeline leaves changes uncommitted for the user to commit or check in. A request to run the pipeline or an explicit skill invocation with a feature or finding authorizes a run. For a report on a previous run, use its existing transcript.
 
 ## Run in the current project
 
@@ -18,9 +18,9 @@ Use [Invoke-ArchonReview.ps1](Invoke-ArchonReview.ps1), which runs the [feature-
      -Workspace '<workspace root>' -Feature '<feature request>'
    ```
 
-   `<skill dir>` is this skill's base directory. The scripts need PowerShell 7 (`pwsh`) and run the same on Windows, macOS, and Linux, from any shell. Put each value in single quotes; a multiline value can stay as is inside them, and a single quote inside a value is written `'\''`. Run the other scripts below with `pwsh -NoProfile -File` the same way. Before the first agent runs, the runner stops if a provider CLI that `models.yaml` uses is missing; report that to the user, who installs it or sets `CODEX_BIN_PATH` or `CLAUDE_BIN_PATH`.
+   `<skill dir>` is this skill's base directory. The scripts need PowerShell 7.3 or later (`pwsh`) and run on Windows, macOS, and Linux. The examples use a POSIX shell. Use single quotes around values and keep multiline values inside them. Before the first agent runs, the runner checks that the provider CLIs for this mode are available. Install the required CLI or set `CODEX_BIN_PATH` or `CLAUDE_BIN_PATH` to its executable. Keep [models.yaml](models.yaml) in JSON syntax so PowerShell can read it directly.
 
-   The runner detects the version control system. Plastic takes precedence when a workspace also contains a `.git` folder. Reviewers review the uncommitted changes. Both reviewers get the same instructions, so `models.yaml` can give either one any provider. In a git repository, add `-Base <revision>`, such as `-Base main`, only when the user asks to review the branch's changes since that revision; the review then also covers the branch's commits.
+   The runner detects the version control system. Plastic takes precedence when a workspace also contains a `.git` folder. Reviewers review the uncommitted changes. Either reviewer can use Codex or Claude. In a git repository, use `-Base <revision>` when the user asks to include the branch's commits since that revision.
 
    **Continue mode.** To have the implementer of an earlier run apply corrections, such as the findings it should fix, and then review the result, pass that run's transcript:
 
@@ -29,18 +29,22 @@ Use [Invoke-ArchonReview.ps1](Invoke-ArchonReview.ps1), which runs the [feature-
      -Workspace '<workspace root>' -ContinueFrom '<transcript>' -Corrections '<corrections>' -Feature '<feature request>'
    ```
 
-   `-ContinueFrom` takes the transcript of the completed run that implemented, or of a later continue run; a review-only run has no implementer to continue. `-Feature` is the original request, which the reviewers check the changes against. The continue step resumes the implementer's own session with the provider, model, and effort its first run recorded, whatever `models.yaml` says now, and gives it the same write access as the implement step. If the implementer reports the corrections as blocked, the reviews are skipped.
-4. Keep monitoring the same run until it reaches a terminal outcome. Save the exact path it prints after `[workflow] Transcript:`. If it fails, use that transcript to explain what ran, what stayed uncommitted, and the blocker. Avoid a second launch while the first is active or if its outcome is unknown. If the implementer reports the request as blocked, the reviews are skipped and the run still completes; rerun only after the user clarifies the request. Reviewers inspect the changes directly using read-only version control commands and start independently. After both finish, each reviewer gets the peer's findings as a second turn in its own review session. Archon forks each review session with the review's own settings, so the turn reuses the review's prompt cache. A fork fails instead of starting fresh.
+   `-ContinueFrom` takes the transcript of a completed implementation or correction run. `-Feature` is the original request, which the reviewers check the changes against. The continue step resumes the implementer's own session with the provider, model, and effort recorded for the original run. It uses the implementation permission mode. A historical Archon transcript can require the Archon CLI to look up the original implementer's full session ID.
+4. Keep monitoring the same run until it reaches a terminal outcome. Save the exact path it prints after `[workflow] Transcript:`. If it fails, use that transcript to explain what ran, what stayed uncommitted, and the blocker. Avoid a second launch while the first is active or if its outcome is unknown. When the implementer reports `blocked`, the run completes without reviews. Rerun after the user clarifies the request. The two reviewers start independently and inspect the changes using read-only version control commands. Once both finish, the runner resumes each reviewer's own session with the peer's findings. A cross-check fails if the provider returns a different session ID.
+
+## Run evidence
+
+The runner saves each run in `$HOME/.archon-review/runs/<run-id>/`. Use `-EvidenceRoot` to choose another directory outside the workspace. The `transcript.jsonl` file records the request, workspace, run status, step outputs, full session IDs, timings, and reported usage. Each step's directory contains the prompt, JSON schema, provider stdout as JSONL, and stderr. Failed steps keep their available output, and the transcript records the error. These files contain the prompts and workspace output that the providers saw.
 
 ## Return a concise protocol
 
-Run [Get-ArchonRunReport.ps1](scripts/Get-ArchonRunReport.ps1) with `-Transcript` set to that exact JSONL path and `-Workspace` set to the run's workspace root. For a historical run, identify the matching transcript using its workspace, feature, and run metadata before reporting. The helper uses existing Archon records and neither starts a workflow nor changes a workspace. It reads the cross-checks from Archon's node snapshots; older runs saved them in a `cross-checks` folder in the run's artifact directory. Report every entry in `Problems` before the findings.
+Run [Get-ArchonRunReport.ps1](scripts/Get-ArchonRunReport.ps1) with `-Transcript` set to that exact JSONL path and `-Workspace` set to the run's workspace root. The report command also reads historical Archon transcripts and artifacts. It keeps the JSON contract used by implement-ticket. Report every entry in `Problems` before the findings.
 
 - **Implementer.** When the run implemented changes or continued an implementation (`Implementer.Step` is `implement` or `continue`), start with `Implementer.Status`. If it is `blocked`, the implementer found the request or corrections too unclear to implement and the reviews were skipped: give its `Summary`, any files it says it changed, and its `Questions` for the user to answer by rerunning with a clearer feature description or corrections, then stop the protocol there. Otherwise give its `Summary` briefly, then its `Assumptions` and `Questions` as points for the user's own code review.
 
 - **Timeline.** Give wall time, then one row per agent step with provider, response time including tool work, and a short account of what it returned or confirmed. Note overlap for parallel reviews and cross-checks. Include a skipped or failed step only when it helps explain the run.
-- **Budget.** Providers bill each kind of token at its own rate, so show them separately, by step and in total: `UncachedInput`, `CachedInput` (cache reads), `InputCacheWrites`, and `Output`, plus recorded currency spend when available. Never show a combined input count or add the kinds together. Use `not reported` for missing counters, such as Codex cache writes or dollar cost, and label partial totals. Never infer charges from list prices. Resumed sessions report usage to date; the helper subtracts the review turn from a cross-check, and the earlier implementer turns from a continue step, and says so in `UsageNote`. Label those numbers as derived, and say when a total still counts a review twice. A cross-check runs a turn even when the peer reported no findings. A forked turn may report only its own usage; the `UsageNote` then says so.
-- **Findings.** The workflow's `review_rules` input defines the priority scale. The review prepares the change for human review, so any violation of the project's coding guidelines or instruction files is P1; do not downgrade those. Triage every finding by the peer's `Verdict`. Merge genuine duplicates across reviewers, keep source finding IDs, and present the location, impact, and proposed fix succinctly.
+- **Budget.** Show token usage by step and in total. Use `UncachedInput`, `CachedInput` (cache reads), `InputCacheWrites`, and `Output`. When the user asks for detailed spend, show one table row per model run and combine `UncachedInput` and `InputCacheWrites` in an **Uncached + writes** column. Show cache reads and output in their own columns. Mark a count as `not reported` if any counter it needs is missing. Use provider-recorded spend when available. Estimate missing Codex costs with the rates below and label partial totals. Use `UsageNote` to explain derived per-turn figures and any overlap. A cross-check runs even when the peer reported no findings.
+- **Findings.** [FeatureReviewPrompts.psd1](scripts/FeatureReviewPrompts.psd1) defines the priority scale. Guideline violations are P1. Triage every finding by the peer's `Verdict`. Merge genuine duplicates across reviewers, keep source finding IDs, and present the location, impact, and proposed fix succinctly.
   - **Agreed:** `confirmed`. Preserve priority disagreements between `ProposedPriority` and `PeerPriority`.
   - **Needs a decision:** `disputed` or `needs_evidence`. Give both sides' reasoning; do not dismiss a finding on your own.
   - **One-sided:** `not_assessed`, when the peer's cross-check completed without assessing it.
@@ -48,3 +52,18 @@ Run [Get-ArchonRunReport.ps1](scripts/Get-ArchonRunReport.ps1) with `-Transcript
   - Distinguish completed reviews with no findings, and cross-checks with an empty `assessments` array, from missing evidence (`MissingReviewOutputs`).
 - **Ask the implementer.** When the implementer's status is `implemented`, give `Implementer.ResumeCommand` in a code block tagged with `Implementer.ResumeShell` (`powershell` on Windows, `bash` elsewhere) so the user can ask the implementer about its decisions during their code review. The command reopens the implementer's own session read-only. Do not run it yourself. Mention that its answers are its recollection of the work, and that it should re-read files changed since the run. If `ResumeCommand` is empty, give `Implementer.Note` instead.
 - End with what is left uncommitted for the user to commit or check in, and any material verification limitation. Keep transcripts and raw tool outputs out of the user-facing protocol.
+
+## Estimate Codex cost
+
+Use this snapshot of Standard short-context API prices from November 29, 2026. Rates are in USD per million tokens. [OpenAI API pricing](https://developers.openai.com/api/docs/pricing?context-length=short)
+
+| Model | Uncached input | Cache read | 30m cache write | 12h cache write | Output |
+|---|---:|---:|---:|---:|---:|
+| `gpt-6.2-astra` | 8.00 | 0.40 | 10.00 | 20.00 | 40.00 |
+| `gpt-6.2-sol` | 2.00 | 0.10 | 2.50 | 5.00 | 10.00 |
+| `gpt-6-astra` | 10.00 | 1.00 | 12.50 | 25.00 | 50.00 |
+| `gpt-6.1-sol` | 2.00 | 0.10 | 2.50 | 5.00 | 10.00 |
+
+For each Codex step with no `RecordedUsd`, use the row for its `Model` and the per-step token counts from the report. Price `UncachedInput` and `InputCacheWrites` at their respective rates. Multiply each token count by its rate, add the products, and divide by 1,000,000. If positive cache writes have no lifetime breakdown, apply the 30m rate and state that assumption. A reported zero write count contributes zero. Codex can emit zero when the underlying response omits the write count.
+
+Label the result **estimated API cost**. For a combined total, add each step's recorded cost where available and its estimate otherwise. Label the combined total as an estimate when it includes one. If the model has no rate in the table, a token counter is missing, or `UsageNote` indicates that usage includes earlier turns, report the available subtotal as partial and explain the gap.

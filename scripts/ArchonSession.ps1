@@ -1,7 +1,4 @@
-# Shared helpers for resuming a provider session that an Archon run started. Dot-source this
-# file. The implementer-continuation runner sends turns with it, and the run
-# report and launcher use it to find executables and session IDs. Provider details live only
-# here, so a different provider in models.yaml needs no change in the callers.
+# Shared provider CLI helpers and session lookup for historical Archon runs.
 # Every script runs under PowerShell 7 on Windows, macOS, and Linux.
 #Requires -Version 7.3
 
@@ -52,6 +49,7 @@ function Get-ClaudeExecutable {
 # Returns $null when Archon has no record of the run for this workspace.
 function Get-ArchonRunRecord([guid]$RunId, [string]$Workspace) {
     $archon = Get-ArchonExecutable
+    if (!(Test-Path -LiteralPath $archon -PathType Leaf)) { return $null }
     # Windows PowerShell turns redirected native stderr into errors under 'Stop'.
     $runJson = & { $ErrorActionPreference = 'Continue'; & $archon workflow get $RunId.ToString() --verbose --json --cwd $Workspace 2>$null }
     if ($LASTEXITCODE -ne 0 -or !$runJson) { return $null }
@@ -72,8 +70,8 @@ function Find-ArchonSessionId($RunNode, $Binding) {
 
 # ArgumentList passes each argument intact on every platform; .NET quotes it for Windows.
 # The prompt goes over UTF-8 stdin, so its text cannot become command arguments.
-function Invoke-ArchonProviderProcess([string]$Provider, [string]$Executable, [string[]]$Arguments,
-    [string]$Prompt, [string]$Workspace) {
+function New-ArchonProviderProcessInfo([string]$Provider, [string]$Executable, [string[]]$Arguments,
+    [string]$Workspace) {
     $info = [Diagnostics.ProcessStartInfo]::new()
     $info.FileName = $Executable
     $info.WorkingDirectory = $Workspace
@@ -85,13 +83,19 @@ function Invoke-ArchonProviderProcess([string]$Provider, [string]$Executable, [s
     $info.RedirectStandardError = $true
     $info.StandardOutputEncoding = $script:ArchonUtf8
     $info.StandardErrorEncoding = $script:ArchonUtf8
+    $info.EnvironmentVariables['PYTHONDONTWRITEBYTECODE'] = '1'
     if ($Provider -ceq 'claude') {
         $info.EnvironmentVariables.Remove('CLAUDECODE')
         # Archon's Claude steps run without the claude.ai MCP connectors. A resumed turn that
         # loads them gets a different prompt prefix and misses the session's prompt cache.
         $info.EnvironmentVariables['ENABLE_CLAUDEAI_MCP_SERVERS'] = 'false'
     }
+    $info
+}
 
+function Invoke-ArchonProviderProcess([string]$Provider, [string]$Executable, [string[]]$Arguments,
+    [string]$Prompt, [string]$Workspace) {
+    $info = New-ArchonProviderProcessInfo $Provider $Executable $Arguments $Workspace
     $process = [Diagnostics.Process]::Start($info)
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
@@ -134,51 +138,59 @@ function Get-CodexSessionSettings([string]$Workspace) {
     $settings
 }
 
-# Sends one turn to an existing session and returns its structured result with telemetry.
-# Tokens use Archon's field names. Codex reports session-to-date tokens on resume, and Claude
-# reports session-to-date cost; callers that need one turn's usage subtract the earlier turns.
-# -WriteAccess gives a Codex turn the full access Archon gives its agent nodes; Claude turns
-# always run with bypassed permissions, as Archon runs them.
-function Invoke-ArchonSessionTurn {
+function Get-ArchonProviderArguments {
     param(
-        [Parameter(Mandatory)][string]$Provider,
-        [Parameter(Mandatory)][guid]$SessionId,
-        [Parameter(Mandatory)][string]$Model,
-        [Parameter(Mandatory)][string]$Effort,
-        [Parameter(Mandatory)][string]$Workspace,
-        [Parameter(Mandatory)][string]$Prompt,
-        [Parameter(Mandatory)][string]$Schema,
-        # Codex reads its output schema from a file; it is written here and removed afterwards.
-        [Parameter(Mandatory)][string]$SchemaDirectory,
-        [string]$ClaudeExecutable,
+        [string]$Provider,
+        [guid]$SessionId,
+        [string]$Model,
+        [string]$Effort,
+        [string]$Workspace,
+        [string]$Schema,
+        [string]$SchemaPath,
+        [switch]$Legacy,
         [switch]$WriteAccess
     )
 
-    $timer = [Diagnostics.Stopwatch]::StartNew()
-    $cost = $null
     if ($Provider -ceq 'codex') {
-        $codex = Get-CodexExecutable
-        if (!$codex) { throw 'Codex is not installed.' }
-        [void][IO.Directory]::CreateDirectory($SchemaDirectory)
-        $schemaPath = Join-Path $SchemaDirectory "session-turn-$([guid]::NewGuid()).schema.json"
-        [IO.File]::WriteAllText($schemaPath, $Schema, $script:ArchonUtf8)
-        try {
-            $arguments = @('--ask-for-approval', 'never', 'exec', '--skip-git-repo-check', '--json',
-                '--output-schema', $schemaPath, '--model', $Model, '-c', "model_reasoning_effort=$Effort")
-            if ($WriteAccess) { $arguments += @('-c', 'sandbox_mode="danger-full-access"') }
-            $arguments += Get-CodexSessionSettings $Workspace
-            $arguments += @('resume', $SessionId.ToString(), '-')
-            $response = Invoke-ArchonProviderProcess $Provider $codex $arguments $Prompt $Workspace
-        } finally {
-            Remove-Item -LiteralPath $schemaPath -Force
+        $arguments = @('--ask-for-approval', 'never', 'exec', '--skip-git-repo-check', '--json',
+            '--output-schema', $SchemaPath, '--model', $Model, '-c', "model_reasoning_effort=$Effort")
+        if (!$Legacy) {
+            $sandbox = if ($WriteAccess) { 'workspace-write' } else { 'read-only' }
+            $arguments += @('--sandbox', $sandbox)
+        } elseif ($WriteAccess) {
+            $arguments += @('-c', 'sandbox_mode="danger-full-access"')
         }
-        $events = @(foreach ($line in $response -split '\r?\n') {
+        $arguments += Get-CodexSessionSettings $Workspace
+        if ($SessionId -ne [guid]::Empty) { $arguments += @('resume', $SessionId.ToString()) }
+        return $arguments + '-'
+    }
+    if ($Provider -ceq 'claude') {
+        $format = if ($Legacy) { 'json' } else { 'stream-json' }
+        $permission = if ($Legacy) { 'bypassPermissions' } elseif ($WriteAccess) { 'acceptEdits' } else { 'plan' }
+        $arguments = @('--print', '--output-format', $format, '--json-schema', $Schema,
+            '--model', $Model, '--effort', $Effort, '--setting-sources', 'project,user',
+            '--permission-mode', $permission, '--strict-mcp-config')
+        if ($SessionId -ne [guid]::Empty) { $arguments += @('--resume', $SessionId.ToString()) }
+        if (!$Legacy) {
+            $arguments += @('--verbose', '--permission-prompts', 'none')
+            if (!$WriteAccess) { $arguments += @('--tools', 'Read,Grep,Glob,Bash') }
+        }
+        return $arguments
+    }
+    throw "Unsupported provider. Provider=$Provider"
+}
+
+function ConvertFrom-ArchonProviderTurn([string]$Provider, [string]$Response, [guid]$SessionId, [switch]$Legacy) {
+    $cost = $null
+    $actualId = [guid]::Empty
+    if ($Provider -ceq 'codex') {
+        $events = @(foreach ($line in $Response -split '\r?\n') {
             if (![string]::IsNullOrWhiteSpace($line)) { ConvertFrom-Json -InputObject $line }
         })
         $threads = @($events | Where-Object type -ceq 'thread.started')
         $completed = $events | Where-Object type -ceq 'turn.completed' | Select-Object -Last 1
-        if ($threads.Count -ne 1 -or $threads[0].thread_id -ne $SessionId -or !$completed) {
-            throw "Codex did not complete a turn in the exact session. SessionId=$SessionId"
+        if ($threads.Count -ne 1 -or ![guid]::TryParseExact($threads[0].thread_id, 'D', [ref]$actualId) -or !$completed) {
+            throw 'Codex did not return a completed turn with a session ID.'
         }
         $lastMessage = $events | Where-Object { $_.type -ceq 'item.completed' -and $_.item.type -ceq 'agent_message' } |
             Select-Object -Last 1
@@ -193,19 +205,19 @@ function Invoke-ArchonSessionTurn {
             cacheReadOutput = $usage.cached_output_tokens
         }
     } elseif ($Provider -ceq 'claude') {
-        $claude = $ClaudeExecutable
-        if (!$claude) { $claude = Get-ClaudeExecutable }
-        if (!$claude) { throw 'Claude Code is not installed.' }
-        # --strict-mcp-config keeps the turn's MCP servers to none, as in the original step.
-        $arguments = @('--print', '--resume', $SessionId.ToString(), '--output-format', 'json', '--json-schema', $Schema,
-            '--model', $Model, '--effort', $Effort, '--setting-sources', 'project,user',
-            '--permission-mode', 'bypassPermissions', '--strict-mcp-config')
-        $response = Invoke-ArchonProviderProcess $Provider $claude $arguments $Prompt $Workspace | ConvertFrom-Json
-        if ($response.session_id -ne $SessionId -or $response.is_error -or $response.subtype -cne 'success') {
-            throw "Claude did not complete a turn in the exact session. SessionId=$SessionId"
+        $reply = if ($Legacy) { ConvertFrom-Json -InputObject $Response } else {
+            foreach ($line in $Response -split '\r?\n') {
+                if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                $event = ConvertFrom-Json -InputObject $line
+                if ($event.type -ceq 'result') { $event }
+            }
         }
-        $result = $response.structured_output
-        $usage = $response.usage
+        if (@($reply).Count -ne 1 -or $reply.is_error -or $reply.subtype -cne 'success' -or
+            ![guid]::TryParseExact($reply.session_id, 'D', [ref]$actualId)) {
+            throw 'Claude did not return a completed turn with a session ID.'
+        }
+        $result = $reply.structured_output
+        $usage = $reply.usage
         $inputTotal = $null
         if ($null -ne $usage.input_tokens -and $null -ne $usage.cache_read_input_tokens -and
             $null -ne $usage.cache_creation_input_tokens) {
@@ -218,16 +230,55 @@ function Invoke-ArchonSessionTurn {
             output = $usage.output_tokens
             cacheReadOutput = $usage.cache_read_output_tokens
         }
-        $cost = $response.total_cost_usd
+        $cost = $reply.total_cost_usd
     } else {
-        throw "Resuming a session is not supported for this provider. Provider=$Provider"
+        throw "Unsupported provider. Provider=$Provider"
     }
-    $timer.Stop()
+    if ($SessionId -ne [guid]::Empty -and $actualId -ne $SessionId) {
+        throw "$Provider returned a different session. Expected=$SessionId Actual=$actualId"
+    }
 
     [pscustomobject]@{
         Result = $result
+        SessionId = $actualId.ToString()
         Tokens = $tokens
         CostUsd = $cost
-        DurationMs = $timer.ElapsedMilliseconds
+    }
+}
+
+# The historical workflow's continuation uses the same CLI adapter.
+function Invoke-ArchonSessionTurn {
+    param(
+        [Parameter(Mandatory)][string]$Provider,
+        [Parameter(Mandatory)][guid]$SessionId,
+        [Parameter(Mandatory)][string]$Model,
+        [Parameter(Mandatory)][string]$Effort,
+        [Parameter(Mandatory)][string]$Workspace,
+        [Parameter(Mandatory)][string]$Prompt,
+        [Parameter(Mandatory)][string]$Schema,
+        [Parameter(Mandatory)][string]$SchemaDirectory,
+        [string]$ClaudeExecutable,
+        [switch]$WriteAccess
+    )
+
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $schemaPath = $null
+    try {
+        $executable = if ($Provider -ceq 'codex') {
+            [void][IO.Directory]::CreateDirectory($SchemaDirectory)
+            $schemaPath = Join-Path $SchemaDirectory "session-turn-$([guid]::NewGuid()).schema.json"
+            [IO.File]::WriteAllText($schemaPath, $Schema, $script:ArchonUtf8)
+            Get-CodexExecutable
+        } elseif ($Provider -ceq 'claude') {
+            if ($ClaudeExecutable) { $ClaudeExecutable } else { Get-ClaudeExecutable }
+        }
+        if (!$executable) { throw "No executable configured for $Provider." }
+        $arguments = Get-ArchonProviderArguments -Provider $Provider -SessionId $SessionId -Model $Model `
+            -Effort $Effort -Workspace $Workspace -Schema $Schema -SchemaPath $schemaPath -Legacy -WriteAccess:$WriteAccess
+        $response = Invoke-ArchonProviderProcess $Provider $executable $arguments $Prompt $Workspace
+        $result = ConvertFrom-ArchonProviderTurn $Provider $response $SessionId -Legacy
+        $result | Add-Member -NotePropertyName DurationMs -NotePropertyValue $timer.ElapsedMilliseconds -PassThru
+    } finally {
+        if ($schemaPath -and [IO.File]::Exists($schemaPath)) { Remove-Item -LiteralPath $schemaPath -Force }
     }
 }
