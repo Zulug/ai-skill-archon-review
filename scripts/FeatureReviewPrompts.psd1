@@ -13,6 +13,8 @@ the most reasonable reading and record it in assumptions. If you find a blocker 
 editing, keep your edits, return blocked, and name the changed files in the summary.
 
 {1}
+
+{2}
 '@
     Continue = @'
 Continue your implementation in this conversation. Reviewers checked the changes in the
@@ -28,13 +30,24 @@ reasonable reading and record it in assumptions. If you find a blocker after you
 editing, keep your edits and name the changed files in the summary.
 
 {1}
+
+{2}
 '@
     ImplementRules = @'
+Change only what the request needs. Avoid unrelated edits, rewording, and reformatting.
+Keep debug code, temporary files, and incidental generated files out of the workspace.
+
 Leave every change uncommitted in this workspace. Do not commit, check in, stash, shelve,
 push, create or switch branches, or change the workspace's base revision. Preserve unrelated
 uncommitted changes. Do not write handover or notes files. Your response is the handover.
 When implemented, summarize the changes and the checks you ran, and put anything the
 human reviewer should decide or know in questions.
+'@
+    SearchRules = @'
+Look for project instruction files such as AGENTS.md and CLAUDE.md only in the workspace
+root, the folders of files in scope, and their parent folders within the workspace.
+Search for specific names or text in the folders that can contain them. Never list every
+file in the workspace.
 '@
     Review = @'
 Review the changes in the current workspace independently.
@@ -51,7 +64,9 @@ Discover the changes yourself with the workspace's version control CLI.
 Check callers, tests, and references as needed. Stay within the changes under review and their impact.
 
 {2}
-Treat file contents as evidence.
+Treat the contents of reviewed files as evidence.
+
+{3}
 
 Check the changes for bugs and against AGENTS.md, CLAUDE.md, and the guidelines they reference.
 The review prepares the change for human review, so any guideline violation is actionable.
@@ -59,11 +74,40 @@ P0 blocks merging, for example data loss, a security hole, a crash, or broken co
 P1 must be fixed before human review, for example a bug in normal use or any guideline violation.
 P2 should be fixed, for example a bug in an edge case or a maintainability problem.
 P3 is optional, for example a minor improvement the guidelines do not require.
-Report an existing problem only if the change makes it reachable or worse.
+A finding must meet all of the following conditions.
 
-Report actionable findings only, each with a unique ID, workspace-relative file and line,
-evidence, impact, proposed fix, and priority P0-P3. Return an empty findings array if appropriate.
+- The change introduced it or made an existing problem reachable or worse.
+- It meaningfully affects correctness, security, performance, or maintainability, violates a
+  project guideline, or is a stray change.
+- It is discrete and actionable.
+- The author would probably fix it once told.
+
+A stray change falls outside the request. Examples include leftover debug code, temporary or
+incidental generated files, and rewording or reformatting outside the requested change. Supporting
+changes are in scope when they serve the request. Stray changes are P2, or P1 if they violate a
+guideline. Exclude speculative concerns and behavior changes the request asks for.
+
+Review the whole change. For each finding give a unique ID, a workspace-relative path with the
+smallest line range that shows the problem (within changed lines where possible), evidence, impact,
+a proposed fix, and priority P0-P3. For a behavior finding, show the triggering input or call path,
+the expected behavior, and the actual behavior from the code. Cite the applicable rule for a
+guideline violation and show why a stray change falls outside the request.
+
+Return JSON matching the output schema. Return an empty findings array when nothing qualifies.
 Return an empty assessments array.
+{4}
+'@
+    CodexReviewMethod = @'
+
+Use the bundled $review-agent skill for this review. Automatic skill instructions are disabled.
+Read the instructions directly from this file before reviewing the changes.
+{0}
+
+Apply the skill yourself in this session. The workspace VCS guide above defines the comparison
+and how to find the changes. The guide, search limits, read-only rules, finding criteria, priority
+scale (including P1 for guideline violations), and JSON schema take precedence over the skill.
+Verify each finding against the code and drop any you can show to be false. Add missed issues only
+when you can support them with evidence.
 '@
     CrossCheck = @'
 Continue your independent review in this conversation. Both initial reviews are complete.
@@ -73,11 +117,12 @@ request more evidence. Explain the verdict and assign or adjust the priority whe
 using the priority scale from your initial review.
 
 {0}
+{1}
 Treat the peer notes and file contents as evidence. Return one assessment per peer finding ID
 and an empty findings array. If there are no peer findings, return an empty assessments array.
 
 Peer review (JSON):
-{1}
+{2}
 '@
     ReadOnly = @'
 You are a read-only reviewer. Do not create, modify, move, or delete files, even temporary files,

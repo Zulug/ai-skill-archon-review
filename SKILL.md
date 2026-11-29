@@ -22,6 +22,10 @@ Use [Invoke-ArchonReview.ps1](Invoke-ArchonReview.ps1) to run the pipeline in pl
 
    The runner detects the version control system. Plastic takes precedence when a workspace also contains a `.git` folder. Reviewers review the uncommitted changes. Either reviewer can use Codex or Claude. In a git repository, use `-Base <revision>` when the user asks to include the branch's commits since that revision.
 
+   In Git and Plastic, each Codex reviewer reads and applies Codex's bundled `review-agent` skill directly. The runner keeps automatic skill instructions disabled. The workspace's version control guide defines the changes to review, and the runner's finding rules, priority scale, and JSON schema apply. Claude uses the runner's plain review prompt.
+
+   Implementers and reviewers look for project instructions at the workspace root and along the paths of files in scope. They narrow code searches to relevant folders. Implementers keep edits within the request. Reviewers cover the full change and require concrete evidence for each finding, including guideline violations and stray edits.
+
    **Continue mode.** To have the implementer of an earlier run apply corrections, such as the findings it should fix, and then review the result, pass that run's transcript:
 
    ```bash

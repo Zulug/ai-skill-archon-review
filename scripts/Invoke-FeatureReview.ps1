@@ -209,10 +209,10 @@ try {
     if ($Mode -ne 'review') {
         $implementation = $models.implementer + @{
             Id = $Mode; WriteAccess = $true; Schema = $prompts.ImplementSchema; SessionId = [guid]::Empty
-            Prompt = $prompts.Implement -f $Feature, $prompts.ImplementRules
+            Prompt = $prompts.Implement -f $Feature, $prompts.ImplementRules, $prompts.SearchRules
         }
         if ($Mode -eq 'continue') {
-            $implementation.Prompt = $prompts.Continue -f $Corrections, $prompts.ImplementRules
+            $implementation.Prompt = $prompts.Continue -f $Corrections, $prompts.ImplementRules, $prompts.SearchRules
             $implementation.SessionId = [guid]::ParseExact($SourceImplementer.SessionId, 'D')
             $implementation.PriorTokens = $SourceImplementer.SessionUsage.Tokens
             $implementation.PriorCostUsd = $SourceImplementer.SessionUsage.CostUsd
@@ -225,10 +225,15 @@ try {
         }
     }
 
-    $reviewPrompt = $prompts.Review -f $Feature, $VcsGuide, $prompts.ReadOnly
     $reviewSpecs = foreach ($side in 'a', 'b') {
-        $models["reviewer-$side"] + @{
-            Id = "review_$side"; Prompt = $reviewPrompt; Schema = $prompts.ReviewSchema
+        $reviewer = $models["reviewer-$side"]
+        $reviewMethod = if ($reviewer.Provider -ceq 'codex') {
+            $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+            $prompts.CodexReviewMethod -f (Join-Path $codexHome 'skills/.system/review-agent/SKILL.md')
+        }
+        $reviewer + @{
+            Id = "review_$side"; Schema = $prompts.ReviewSchema
+            Prompt = $prompts.Review -f $Feature, $VcsGuide, $prompts.ReadOnly, $prompts.SearchRules, $reviewMethod
             SessionId = [guid]::Empty; WriteAccess = $false
         }
     }
@@ -238,7 +243,7 @@ try {
         $peerJson = ConvertTo-Json -InputObject $reviews[$peer].Result -Depth 20
         $models[$spec.Id.Replace('review_', 'reviewer-')] + @{
             Id = $spec.Id.Replace('review_', 'cross_check_')
-            Prompt = $prompts.CrossCheck -f $prompts.ReadOnly, $peerJson
+            Prompt = $prompts.CrossCheck -f $prompts.ReadOnly, $prompts.SearchRules, $peerJson
             Schema = $spec.Schema; SessionId = [guid]$reviews[$spec.Id].SessionId; WriteAccess = $false
         }
     }
