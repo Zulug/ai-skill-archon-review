@@ -50,12 +50,10 @@ merges the duplicates into one issue.
 
 - Add a review step and a cross-check step per reviewer. Every cross-check depends on every
   review, so the slowest review gates the cross-checks.
-- Replace the reviewer pairs with lists: the cross-check runner's `-Reviewer a|b` and its
-  single peer, the report's `review_a`/`review_b` mapping, and the single `Verdict` and
+- Replace the reviewer pairs with lists: each cross-check step's single peer review, the report's `review_a`/`review_b` mapping, and the single `Verdict` and
   `PeerPriority` per finding, which become per-peer votes plus the median.
 - Prefix finding IDs with their reviewer, such as `b/F1`, because each reviewer chooses its
   own IDs. Each cross-check must assess every peer finding exactly once.
-- Choose a review method per provider instead of tying `claude_review_method` to `review_b`.
 - implement-ticket's fix rule becomes the median threshold.
 
 ## Independence and cost

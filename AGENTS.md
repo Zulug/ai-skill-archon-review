@@ -6,7 +6,7 @@ This repository contains the Archon skill that implements or reviews changes in 
 - [Invoke-ArchonReview.ps1](Invoke-ArchonReview.ps1) launches the workflow in the target workspace.
 - [.archon/workflows/feature-review.yaml](.archon/workflows/feature-review.yaml) defines the implementation, continuation, review, and cross-check steps.
 - [models.yaml](models.yaml) maps workflow aliases to providers, models, and effort settings.
-- [scripts/](scripts/) contains shared session helpers, the cross-check and continuation runners, and the run report.
+- [scripts/](scripts/) contains shared session helpers, the continuation runner, and the run report.
 - [docs/](docs/) contains design notes.
 
 ## Dogfooding
@@ -19,7 +19,7 @@ A run uses the installed copy's workflow, `models.yaml`, and scripts, even when 
 
 ## PowerShell compatibility
 
-`Invoke-ArchonReview.ps1` requires PowerShell 7.3 or later. Every script that a workflow bash node runs through `powershell.exe`, and every script it calls or dot-sources, must also run under Windows PowerShell 5.1. Today that means `scripts/Resume-ArchonImplementer.ps1` (the `continue` node), `scripts/Resume-ArchonReviewer.ps1` (the `cross_check_a` node), and `scripts/ArchonSession.ps1`, which both runners dot-source.
+`Invoke-ArchonReview.ps1` requires PowerShell 7.3 or later. Every script that a workflow bash node runs through `powershell.exe`, and every script it calls or dot-sources, must also run under Windows PowerShell 5.1. Today that means `scripts/Resume-ArchonImplementer.ps1` (the `continue` node) and `scripts/ArchonSession.ps1`, which it dot-sources.
 
 ## Report contract with implement-ticket
 

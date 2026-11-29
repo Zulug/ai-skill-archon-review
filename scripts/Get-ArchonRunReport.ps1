@@ -49,7 +49,7 @@ function Get-UsageDelta($Total, $Prior) {
 
 $expected = @{ review_a = 'findings'; review_b = 'findings'; cross_check_a = 'assessments'; cross_check_b = 'assessments' }
 $outputs = @{}
-# The cross-check runner saves its full result. Older runs also ran cross_check_b through it.
+# Older runs ran cross-checks through a script that saved its full result here.
 foreach ($id in @('cross_check_a', 'cross_check_b')) {
     $file = Join-Path $artifactDir "cross-checks\$id.json"
     if (Test-Path -LiteralPath $file -PathType Leaf) {
@@ -63,7 +63,7 @@ if (Test-Path -LiteralPath $continueFile -PathType Leaf) {
     $saved = Get-Content -LiteralPath $continueFile -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($saved.PSObject.Properties['status']) { $outputs['continue'] = $saved }
 }
-# Archon records the structured outputs of its agent steps, including cross_check_b, in
+# Archon records the structured outputs of its agent steps, including the cross-checks, in
 # cumulative node snapshots. It writes a snapshot when a later node starts, so the
 # record_outputs step captures the final cross-checks.
 $implementOutput = $null
@@ -161,9 +161,15 @@ foreach ($origin in @('a', 'b')) {
 function Set-ResumedTurnUsage($Step, $PriorTokens, $PriorUsd, [string]$PriorLabel) {
     if ($Step.Provider -eq 'codex') {
         $turn = if ($PriorTokens) { Get-UsageDelta $Step.Tokens $PriorTokens }
+        $below = $PriorTokens -and $Step.Tokens -and @($script:TokenFields | Where-Object {
+            $null -ne $Step.Tokens.$_ -and $null -ne $PriorTokens.$_ -and $Step.Tokens.$_ -lt $PriorTokens.$_
+        }).Count
         if ($turn) {
             $Step.Tokens = $turn
             $Step.UsageNote = "Tokens derived: session total minus $PriorLabel."
+        } elseif ($below) {
+            # A forked session can report only its own turn, which then uses less than the review.
+            $Step.UsageNote = "Tokens are this turn's own; some counts are below those of $PriorLabel."
         } elseif ($Step.Tokens) {
             $Step.UsageNote = "Tokens are the session total, including $PriorLabel."
             $problems.Add("$($Step.Step) tokens are the session total; token totals also count $PriorLabel.")
@@ -203,8 +209,9 @@ $missingTokenSteps = [ordered]@{}
 foreach ($field in $tokenFields) {
     $missingTokenSteps[$field] = @($steps | Where-Object { $null -eq $_.Tokens.$field } | ForEach-Object Step)
 }
-if ($done -and ($outputs.cross_check_a.telemetry -or $outputs.cross_check_b.telemetry -or $continueTelemetry)) {
-    # Archon's workflow totals omit provider turns executed by bash nodes.
+if ($done -and @($steps | Where-Object { $_.Step -like 'cross_check_*' -or $_.Step -eq 'continue' }).Count) {
+    # Archon's workflow totals omit provider turns executed by bash nodes, and can count a
+    # resumed session's earlier turns. The steps carry each turn's own usage.
     $tokenTotals = [ordered]@{}
     foreach ($field in $tokenFields) {
         $known = @($steps | ForEach-Object { $_.Tokens.$field } | Where-Object { $null -ne $_ })

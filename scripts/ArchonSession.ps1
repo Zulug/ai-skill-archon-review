@@ -1,5 +1,5 @@
 # Shared helpers for resuming a provider session that an Archon run started. Dot-source this
-# file. The cross-check and implementer-continuation runners send turns with it, and the run
+# file. The implementer-continuation runner sends turns with it, and the run
 # report and launcher use it to find executables and session IDs. Provider details live only
 # here, so a different provider in models.yaml needs no change in the callers.
 # Every script runs under PowerShell 7 on Windows, macOS, and Linux.

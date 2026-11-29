@@ -54,13 +54,6 @@ if (Test-Path -LiteralPath (Join-Path $root '.plastic') -PathType Container) {
     }
     $vcsGuide += ' Plain git diff omits untracked files, and git status and git diff show a changed submodule ' +
         'as a single line.'
-    # Claude Code's code-review skill works from git, so Plastic keeps the plain review.
-    $claudeReviewMethod = 'Run the code-review skill at level high on exactly these changes, choosing its ' +
-        'target to match the scope above rather than its default comparison of the branch against its ' +
-        'remote. Do not pass --fix or --comment. Use its findings as your review: verify each ' +
-        'one, drop any you can show to be false, and add only missed issues you can support with evidence. ' +
-        'Set priorities with the scale below, not its own labels: a nit that violates the project''s ' +
-        'guidelines or instruction files is P1, and other nits are P3.'
 }
 
 $archon = Get-ArchonExecutable
@@ -73,7 +66,6 @@ if ([string]::IsNullOrWhiteSpace($Feature)) {
 }
 $mode = switch ($PSCmdlet.ParameterSetName) { 'Review' { 'review' } 'Continue' { 'continue' } default { 'implement' } }
 $settings = Join-Path $PSScriptRoot 'models.yaml'
-$crossCheckRunner = Join-Path $PSScriptRoot 'scripts\Resume-ArchonReviewer.ps1'
 
 # The continuation resumes the session with the provider, model, and effort the earlier run
 # recorded, so a models.yaml change after that run does not switch the implementer.
@@ -97,8 +89,8 @@ if ($mode -eq 'continue') {
     }
 }
 
-# Stop before any agent runs when a provider this run uses cannot be found; the cross-check and
-# continue runners resume sessions with these same executables.
+# Stop before any agent runs when a provider this run uses cannot be found; the continue runner
+# resumes sessions with these same executables.
 $providers = @([regex]::Matches((Get-Content -LiteralPath $settings -Raw -Encoding UTF8), 'provider:\s*([\w-]+)') |
     ForEach-Object { $_.Groups[1].Value })
 if ($implementerSession) { $providers += $sourceImplementer.Provider }
@@ -137,9 +129,7 @@ try {
     }
 
     # The workflow definition stays in the skill, so the workspace gets no .archon folder.
-    $inputs = @('--input', "feature=$Feature", '--input', "mode=$mode", '--input', "vcs_guide=$vcsGuide",
-        '--input', "cross_check_runner=$crossCheckRunner")
-    if ($claudeReviewMethod) { $inputs += @('--input', "claude_review_method=$claudeReviewMethod") }
+    $inputs = @('--input', "feature=$Feature", '--input', "mode=$mode", '--input', "vcs_guide=$vcsGuide")
     if ($implementerSession) {
         $inputs += @('--input', "corrections=$Corrections", '--input', "implementer_session=$implementerSession",
             '--input', "continue_runner=$(Join-Path $PSScriptRoot 'scripts\Resume-ArchonImplementer.ps1')")
