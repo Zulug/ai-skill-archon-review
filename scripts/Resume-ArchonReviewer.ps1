@@ -57,6 +57,32 @@ foreach ($finding in $peerFindings) {
         throw 'The peer review contains missing or duplicate finding IDs.'
     }
 }
+$model = $binding.model.requested
+$effort = $binding.effort
+if (!$model -or !$effort) { throw 'Archon did not record the reviewer model and effort.' }
+
+# Archon snapshots a node's output only when a later node starts, and the transcript keeps only
+# the tail of exec output. Save the full result so the run report can read it.
+function Write-CrossCheckResult($Assessments, $Telemetry) {
+    $json = ConvertTo-Json -InputObject @{ assessments = @($Assessments); telemetry = $Telemetry } -Depth 10 -Compress
+    $resultDirectory = Join-Path $artifactRoot 'cross-checks'
+    [void][IO.Directory]::CreateDirectory($resultDirectory)
+    [IO.File]::WriteAllText((Join-Path $resultDirectory "cross_check_$Reviewer.json"), $json, $utf8)
+    $json
+}
+
+# With no peer findings there is nothing to assess, so no provider turn runs.
+if ($expectedIds.Count -eq 0) {
+    Write-CrossCheckResult @() @{
+        provider = $provider
+        model = $model
+        skipped = $true
+        duration_ms = 0
+        tokens = @{ input = 0; cacheRead = 0; cacheWrite = 0; output = 0 }
+        cost_usd = 0
+    }
+    return
+}
 
 $findingsJson = ConvertTo-Json -InputObject $peerFindings -Depth 12 -Compress
 $prompt = @"
@@ -78,9 +104,6 @@ $findingsJson
 $schema = @'
 {"type":"object","additionalProperties":false,"required":["assessments"],"properties":{"assessments":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["peer_id","verdict","priority","rationale"],"properties":{"peer_id":{"type":"string"},"verdict":{"type":"string","enum":["confirmed","disputed","needs_evidence"]},"priority":{"type":"string","enum":["P0","P1","P2","P3","unassigned"]},"rationale":{"type":"string"}}}}}}
 '@
-$model = $binding.model.requested
-$effort = $binding.effort
-if (!$model -or !$effort) { throw 'Archon did not record the reviewer model and effort.' }
 
 $turn = Invoke-ArchonSessionTurn -Provider $provider -SessionId $sessionId -Model $model -Effort $effort `
     -Workspace $workspace -Prompt $prompt -Schema $schema -SchemaDirectory (Join-Path $artifactRoot '.archon') `
@@ -98,20 +121,10 @@ foreach ($assessment in $result.assessments) {
 }
 if ($expectedIds.Count) { throw 'The cross-check did not assess every peer finding.' }
 
-$json = ConvertTo-Json -InputObject @{
-    assessments = $result.assessments
-    telemetry = @{
-        provider = $provider
-        model = $model
-        duration_ms = $turn.DurationMs
-        tokens = $turn.Tokens
-        cost_usd = $turn.CostUsd
-    }
-} -Depth 10 -Compress
-
-# Archon snapshots a node's output only when a later node starts, and the transcript keeps only
-# the tail of exec output. Save the full result so the run report can read it.
-$resultDirectory = Join-Path $artifactRoot 'cross-checks'
-[void][IO.Directory]::CreateDirectory($resultDirectory)
-[IO.File]::WriteAllText((Join-Path $resultDirectory "cross_check_$Reviewer.json"), $json, $utf8)
-$json
+Write-CrossCheckResult $result.assessments @{
+    provider = $provider
+    model = $model
+    duration_ms = $turn.DurationMs
+    tokens = $turn.Tokens
+    cost_usd = $turn.CostUsd
+}

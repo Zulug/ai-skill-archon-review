@@ -166,6 +166,10 @@ function Set-ResumedTurnUsage($Step, $PriorTokens, $PriorUsd, [string]$PriorLabe
     }
 }
 foreach ($check in @($steps | Where-Object { $_.Step -like 'cross_check_*' })) {
+    if ($outputs[$check.Step].telemetry.skipped) {
+        $check.UsageNote = 'Skipped: the peer reported no findings, so no provider turn ran.'
+        continue
+    }
     $reviewStep = 'review_' + $check.Step.Substring($check.Step.Length - 1)
     $review = $steps | Where-Object Step -eq $reviewStep | Select-Object -First 1
     Set-ResumedTurnUsage $check $review.Tokens $review.RecordedUsd $reviewStep

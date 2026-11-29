@@ -85,7 +85,12 @@ function Invoke-ArchonProviderProcess([string]$Provider, [string]$Executable, [s
     $info.RedirectStandardError = $true
     $info.StandardOutputEncoding = $script:ArchonUtf8
     $info.StandardErrorEncoding = $script:ArchonUtf8
-    if ($Provider -ceq 'claude') { $info.EnvironmentVariables.Remove('CLAUDECODE') }
+    if ($Provider -ceq 'claude') {
+        $info.EnvironmentVariables.Remove('CLAUDECODE')
+        # Archon's Claude steps run without the claude.ai MCP connectors. A resumed turn that
+        # loads them gets a different prompt prefix and misses the session's prompt cache.
+        $info.EnvironmentVariables['ENABLE_CLAUDEAI_MCP_SERVERS'] = 'false'
+    }
 
     $process = [Diagnostics.Process]::Start($info)
     try {
@@ -106,6 +111,27 @@ function Invoke-ArchonProviderProcess([string]$Provider, [string]$Executable, [s
     } finally {
         $process.Dispose()
     }
+}
+
+# Archon starts Codex steps without skill instructions, apps, plugins, or the MCP servers in the
+# Codex config. A resumed turn needs the same settings. Otherwise Codex adds these instructions
+# and tools to the session, and every call in the turn sends them.
+function Get-CodexSessionSettings([string]$Workspace) {
+    $settings = @('-c', 'skills.include_instructions=false', '-c', 'features.apps=false', '-c', 'features.plugins=false')
+    $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+    $servers = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($config in @((Join-Path $codexHome 'config.toml'), (Join-Path $Workspace '.codex/config.toml'))) {
+        if (!(Test-Path -LiteralPath $config -PathType Leaf)) { continue }
+        $text = Get-Content -LiteralPath $config -Raw -Encoding UTF8
+        foreach ($match in [regex]::Matches($text, '(?m)^\s*\[\s*mcp_servers\.(?:"([^"]+)"|([A-Za-z0-9_-]+))\s*\]')) {
+            [void]$servers.Add($(if ($match.Groups[1].Success) { $match.Groups[1].Value } else { $match.Groups[2].Value }))
+        }
+    }
+    foreach ($server in $servers) {
+        $key = if ($server -match '^[A-Za-z0-9_-]+$') { $server } else { ConvertTo-Json -InputObject $server }
+        $settings += @('-c', "mcp_servers.$key.enabled=false")
+    }
+    $settings
 }
 
 # Sends one turn to an existing session and returns its structured result with telemetry.
@@ -140,6 +166,7 @@ function Invoke-ArchonSessionTurn {
             $arguments = @('--ask-for-approval', 'never', 'exec', '--skip-git-repo-check', '--json',
                 '--output-schema', $schemaPath, '--model', $Model, '-c', "model_reasoning_effort=$Effort")
             if ($WriteAccess) { $arguments += @('-c', 'sandbox_mode="danger-full-access"') }
+            $arguments += Get-CodexSessionSettings $Workspace
             $arguments += @('resume', $SessionId.ToString(), '-')
             $response = Invoke-ArchonProviderProcess $Provider $codex $arguments $Prompt $Workspace
         } finally {
@@ -169,9 +196,10 @@ function Invoke-ArchonSessionTurn {
         $claude = $ClaudeExecutable
         if (!$claude) { $claude = Get-ClaudeExecutable }
         if (!$claude) { throw 'Claude Code is not installed.' }
+        # --strict-mcp-config keeps the turn's MCP servers to none, as in the original step.
         $arguments = @('--print', '--resume', $SessionId.ToString(), '--output-format', 'json', '--json-schema', $Schema,
             '--model', $Model, '--effort', $Effort, '--setting-sources', 'project,user',
-            '--permission-mode', 'bypassPermissions')
+            '--permission-mode', 'bypassPermissions', '--strict-mcp-config')
         $response = Invoke-ArchonProviderProcess $Provider $claude $arguments $Prompt $Workspace | ConvertFrom-Json
         if ($response.session_id -ne $SessionId -or $response.is_error -or $response.subtype -cne 'success') {
             throw "Claude did not complete a turn in the exact session. SessionId=$SessionId"
