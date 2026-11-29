@@ -39,7 +39,7 @@ There is no test suite. Use these checks for the files you change.
 - Parse-check every changed YAML file.
 - If useful, run `scripts/Get-ArchonRunReport.ps1` read-only with an existing `-Transcript` and the original `-Workspace`. Transcripts of runs against a dev clone are in `C:\Users\User\.archon\workspaces\_folder\<folder name>\logs\*.jsonl`. Their workspace is `C:\Develop\<folder name>`.
 
-Agents leave paid checks to the user. No agent may start Archon runs, invoke `Invoke-ArchonReview.ps1` from either copy, run the `scripts/Resume-*.ps1` runners, or use the `codex` or `claude` CLIs. List any applicable checks in your response for the user to run.
+List any applicable checks in your response for the user to run.
 
 As an exception to the paid-check rule, a session coordinating a user-authorized pipeline run against this workspace uses the installed launcher, never the dev clone's launcher or runners, for every round. This includes the review-only round after `/simplify`, even when the coordinating session edited files itself. The user can authorize the run through a skill invocation or a request in an existing session.
 
