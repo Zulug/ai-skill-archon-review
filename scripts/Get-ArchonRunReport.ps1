@@ -1,3 +1,4 @@
+#Requires -Version 7.3
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Transcript,
@@ -20,33 +21,30 @@ if (-not [guid]::TryParse($start.workflow_id, [ref]$runId)) { throw 'The Archon 
 $done = $events | Where-Object type -eq 'workflow_complete' | Select-Object -Last 1
 $artifactDir = Join-Path $log.Directory.Parent.FullName "artifacts\runs\$runId"
 
+# Providers bill each kind of token at its own rate, so the report keeps them apart and gives no
+# combined input figure. The raw input count includes cache reads and cache writes; uncached
+# input is what remains. Codex has no cache writes, so a missing count subtracts nothing.
+$script:TokenFields = @('UncachedInput', 'CachedInput', 'InputCacheWrites', 'Output')
 function Read-TokenUsage($Tokens) {
     if ($null -eq $Tokens) { return $null }
-    $cachedOutput = $Tokens.cacheReadOutput
-    if ($null -eq $cachedOutput) { $cachedOutput = $Tokens.cachedOutput }
+    $writes = if ($null -ne $Tokens.cacheWrite) { $Tokens.cacheWrite } else { 0 }
     [pscustomobject]@{
-        Input = $Tokens.input
+        UncachedInput = $(if ($null -ne $Tokens.input -and $null -ne $Tokens.cacheRead) { $Tokens.input - $Tokens.cacheRead - $writes })
         CachedInput = $Tokens.cacheRead
-        UncachedInput = $(if ($null -ne $Tokens.input -and $null -ne $Tokens.cacheRead) { $Tokens.input - $Tokens.cacheRead })
         InputCacheWrites = $Tokens.cacheWrite
         Output = $Tokens.output
-        CachedOutput = $cachedOutput
-        UncachedOutput = $(if ($null -ne $Tokens.output -and $null -ne $cachedOutput) { $Tokens.output - $cachedOutput })
     }
 }
 
 # Resumed sessions report usage to date, which includes the original review turn.
 function Get-UsageDelta($Total, $Prior) {
-    $delta = @{}
-    foreach ($field in @('Input', 'CachedInput', 'InputCacheWrites', 'Output', 'CachedOutput')) {
+    $delta = [ordered]@{}
+    foreach ($field in $script:TokenFields) {
         if ($null -eq $Total.$field) { $delta[$field] = $null; continue }
         if ($null -eq $Prior.$field -or $Total.$field -lt $Prior.$field) { return $null }
         $delta[$field] = $Total.$field - $Prior.$field
     }
-    Read-TokenUsage @{
-        input = $delta.Input; cacheRead = $delta.CachedInput; cacheWrite = $delta.InputCacheWrites
-        output = $delta.Output; cacheReadOutput = $delta.CachedOutput
-    }
+    [pscustomobject]$delta
 }
 
 $expected = @{ review_a = 'findings'; review_b = 'findings'; cross_check_a = 'assessments'; cross_check_b = 'assessments' }
@@ -180,7 +178,7 @@ foreach ($step in @($steps | Where-Object Step -eq 'continue')) {
 
 $tokenTotals = Read-TokenUsage $done.tokens
 $recordedUsd = $done.cost_usd
-$tokenFields = @('Input', 'CachedInput', 'UncachedInput', 'InputCacheWrites', 'Output', 'CachedOutput', 'UncachedOutput')
+$tokenFields = $script:TokenFields
 $missingTokenSteps = [ordered]@{}
 foreach ($field in $tokenFields) {
     $missingTokenSteps[$field] = @($steps | Where-Object { $null -eq $_.Tokens.$field } | ForEach-Object Step)
@@ -229,6 +227,8 @@ if ($implementNode) {
             CostUsd = if ($continued) { $continueTelemetry.cost_usd } else { $implementNode.cost_usd }
         }
         ResumeCommand = $null
+        # The shell ResumeCommand is written for: powershell on Windows, bash (or zsh) elsewhere.
+        ResumeShell = $null
         Note = $null
     }
     if (!$implementOutput) { $problems.Add('The implementer''s answer is missing, so its status is unknown.') }
@@ -245,16 +245,23 @@ if ($implementNode) {
         $implementer.Note = 'The continue step did not record the implementer session.'
     }
     if ($implementer.SessionId -and $implementer.Status -ne 'blocked') {
-        $quotedRoot = "'" + $root.Replace("'", "''") + "'"
+        # The user pastes the command into their own shell: PowerShell on Windows, a POSIX shell elsewhere.
+        $shell = if ($IsWindows) { 'powershell' } else { 'bash' }
+        function Format-ShellLiteral([string]$Value) {
+            if ($IsWindows) { "'" + $Value.Replace("'", "''") + "'" } else { "'" + $Value.Replace("'", "'\''") + "'" }
+        }
+        $quotedRoot = Format-ShellLiteral $root
         if ($implementer.Provider -eq 'codex') {
             $codexPath = Get-CodexExecutable
             if (!$codexPath) { $codexPath = 'codex' }
-            $command = "& '$($codexPath.Replace("'", "''"))' resume $($implementer.SessionId) -C $quotedRoot -s read-only"
+            $call = if ($IsWindows) { '& ' } else { '' }
+            $command = "$call$(Format-ShellLiteral $codexPath) resume $($implementer.SessionId) -C $quotedRoot -s read-only"
             if ($implementer.Model) { $command += " -m $($implementer.Model)" }
             if ($implementer.Effort) { $command += " -c model_reasoning_effort=$($implementer.Effort)" }
         } elseif ($implementer.Provider -eq 'claude') {
             # Claude finds a session from the directory it ran in. Plan mode keeps it read-only.
-            $command = "Set-Location -LiteralPath $quotedRoot; claude --resume $($implementer.SessionId) --permission-mode plan"
+            $cd = if ($IsWindows) { "Set-Location -LiteralPath $quotedRoot;" } else { "cd $quotedRoot &&" }
+            $command = "$cd claude --resume $($implementer.SessionId) --permission-mode plan"
             if ($implementer.Model) { $command += " --model $($implementer.Model)" }
             if ($implementer.Effort) { $command += " --effort $($implementer.Effort)" }
         } else {
@@ -262,6 +269,7 @@ if ($implementNode) {
             $implementer.Note = "No resume command for provider $($implementer.Provider)."
         }
         $implementer.ResumeCommand = $command
+        if ($command) { $implementer.ResumeShell = $shell }
     }
 }
 

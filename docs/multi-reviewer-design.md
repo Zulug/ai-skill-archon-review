@@ -64,13 +64,13 @@ Only Codex and Claude are in use, so a third reviewer repeats a provider and ten
 and confirm the same things as its twin. Make it differ on purpose, by model, effort, or
 focus, such as guidelines and style only or correctness and concurrency only.
 
-A review costs far more than a cross-check. In F4E-36489 Phase 1 the reviews read 1.63M and
-1.36M input tokens, and the cross-checks 0.27–0.41M each. A third reviewer adds about one
+A review costs far more than a cross-check. In one large measured change the reviews read 1.63M
+and 1.36M input tokens, and the cross-checks 0.27–0.41M each. A third reviewer adds about one
 review, roughly half the current cost again. Cross-checks stay cheap because they resume
 cached sessions.
 
 ## First experiment
 
-Rerun a past change, such as F4E-36489 Phase 1, with a third review only and no
+Rerun a past change of realistic size with a third review only and no
 cross-checks. Count how many of its findings are new and how many repeat the existing two
 reviews. If most repeat, the third reviewer is not worth its cost.
