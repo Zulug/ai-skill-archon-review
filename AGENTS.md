@@ -33,6 +33,14 @@ The fix rule is defined under "Priority of a finding" in [docs/multi-reviewer-de
 
 Changes to the report contract or fix rule need a matching change in implement-ticket. Agents in a pipeline run edit only this workspace. If your change affects the report contract or fix rule, name the matching implement-ticket change in your summary or questions. The user makes it in a separate run in the implement-ticket repository.
 
+## Prompt cache
+
+Preserve prompt-cache reuse when changing the pipeline. The initial implementer and each independent review start fresh. A zero cache read on the first model request is expected only for these fresh sessions. Fresh sessions can also hit an existing cache.
+
+Each correction resumes the original implementer session. Each cross-check resumes its own reviewer session. Keep the provider, model, effort, tool settings, and output schema consistent across the two turns.
+
+In pipeline tests, use provider logs to check the first model request of each turn. Record the step, session ID, cached input tokens, and total input tokens for that request. Every continuation and cross-check should read cached input on its first request. Report a zero as a cache miss even if later requests hit. Report missing request-level counters as an unverified check.
+
 ## Verification and workspace rules
 
 There is no test suite. Use these checks for the files you change.
