@@ -34,7 +34,35 @@ Use [Invoke-ArchonReview.ps1](Invoke-ArchonReview.ps1) to run the pipeline in pl
    ```
 
    `-ContinueFrom` takes the transcript of a completed implementation or correction run. `-Feature` is the original request, which the reviewers check the changes against. The continue step resumes the implementer's own session with the provider, model, and effort recorded for the original run. It uses the implementation permission mode. A historical Archon transcript can require the Archon CLI to look up the original implementer's full session ID.
-4. Keep monitoring the same run until it reaches a terminal outcome. Save the exact path it prints after `[workflow] Transcript:`. If it fails, use that transcript to explain what ran, what stayed uncommitted, and the blocker. Avoid a second launch while the first is active or if its outcome is unknown. When the implementer reports `blocked`, the run completes without reviews. Rerun after the user clarifies the request. The two reviewers start independently and inspect the changes using read-only version control commands. Once both finish, the runner resumes each reviewer's own session with the peer's findings. A cross-check fails if the provider returns a different session ID.
+4. Wait for a terminal outcome using [the run watcher](#watch-a-run) or keep the existing launcher wait. Save the exact path from the event's `Transcript` or the launcher's `[workflow] Transcript:` line. If the run fails, use that transcript to explain what ran, what stayed uncommitted, and the blocker. Keep one active run per workspace. Reattach to the same run when its outcome is unknown. When the implementer reports `blocked`, the run completes without reviews. Rerun after the user clarifies the request. The two reviewers start independently and inspect the changes using read-only version control commands. Once both finish, the runner resumes each reviewer's own session with the peer's findings. A cross-check fails if the provider returns a different session ID.
+
+## Watch a run
+
+Generate a GUID and save it with the evidence root before launch. Pass it as `-RunId` with any launcher mode. The launcher rejects a second launch with the same ID in that evidence root. The existing command also works without `-RunId` and generates its own ID.
+
+```bash
+run_id="$(pwsh -NoProfile -Command '[guid]::NewGuid().ToString("D")')"
+pwsh -NoProfile -File '<skill dir>/Invoke-ArchonReview.ps1' \
+  -Workspace '<workspace root>' -Feature '<feature request>' -RunId "$run_id"
+```
+
+Run the launcher in a separate shell or in a host background task that can outlive the watcher. Keep the launcher's output available for diagnosing startup errors. Put only the watcher command in the host's notification tool. Use the same absolute `-EvidenceRoot` on all commands when you override the default.
+
+```bash
+pwsh -NoProfile -File '<skill dir>/scripts/Watch-ArchonRun.ps1' -RunId '<run ID>'
+pwsh -NoProfile -File '<skill dir>/scripts/Get-ArchonRunStatus.ps1' -RunId '<run ID>'
+```
+
+- The watcher attaches immediately, including while the launcher is starting. It emits one compact JSON line and exits when an outcome is available. `Type` is `findings_ready`, `failed`, or `implementer_blocked`. Each event has `RunId`, `EventId`, and the absolute `Transcript` path. Failures can include a `Message`. Use the report for findings, failure details, or the implementer's questions.
+- Status returns one JSON object with `RunId`, `Workspace`, `Transcript`, `Steps`, and `Event`. `State` is `awaiting_launch`, `running`, or `terminal`. A status check can also recover a terminal event. If the launcher exits and status still says `awaiting_launch`, check the launcher's error output for a failure before the launch record was saved.
+- The launcher records the run in `launch.json` and holds a lease in the evidence directory while it runs. After the lease is released, the watcher or status check verifies the terminal outcome and saves `terminal.json` before delivery. For an interrupted run, it records a failure in the transcript first. A complete marker with missing review or cross-check outputs yields `failed`.
+- Reattach with the same ID and evidence root after a disconnect or timeout. Attach and status never start providers. Concurrent and later watchers can replay the same line. Use `EventId` (the run ID followed by `/terminal`) to deduplicate delivery. Use the report directly for older transcripts.
+
+In Claude Code, run the watcher command with [Monitor](https://code.claude.com/docs/en/tools-reference#monitor-tool) when available. Monitor forwards command output lines. Its default deadline is 5 minutes and its maximum is 30 minutes, or 10 minutes for a single non-interactive `-p` prompt. Reattach after a deadline notice. Monitor uses Bash permissions and requires Git Bash on Windows. Check the host documentation for version and availability constraints.
+
+In Codex Desktop, use the existing launcher wait or call the watcher with `-TimeoutSeconds 55` and collect its result within the host tool's wait window. Use the largest window the host can reliably return. A bounded watch with no outcome exits silently. Repeat with the same run ID. Query status when you need progress. Detached shells and yielded cells on the probed Desktop host require explicit result collection.
+
+Run `pwsh -NoProfile -File scripts/Test-ArchonRunWait.ps1` from a development checkout for the local, no-provider fixtures. The simulation uses the same 595-second stage timeline for all three modes and counts model wake-ups after launch. The 6-second legacy wait yields 100 total and 95 empty wake-ups. Notification yields 1 total and 0 empty. The 55-second fallback yields 11 total and 10 empty. These are simulated counts and exclude host lifecycle notices and explicit status requests.
 
 ## Run evidence
 

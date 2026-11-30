@@ -8,11 +8,13 @@ param(
     [Parameter(Mandatory)][string]$EvidenceRoot,
     [string]$Corrections,
     $SourceImplementer,
-    [string]$ContinueFrom
+    [string]$ContinueFrom,
+    [hashtable]$Run
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ArchonSession.ps1')
+. (Join-Path $PSScriptRoot 'ArchonRun.ps1')
 
 function Get-ReviewModels([string[]]$Aliases) {
     $settings = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../models.yaml') -Raw | ConvertFrom-Json -AsHashtable
@@ -28,13 +30,6 @@ function Get-ReviewModels([string[]]$Aliases) {
         }
     }
     $models
-}
-
-function Write-ReviewEvent([string]$Type, [System.Collections.IDictionary]$Fields) {
-    $entry = [ordered]@{ type = $Type; workflow_id = $runId; ts = [DateTime]::UtcNow.ToString('o') }
-    foreach ($key in $Fields.Keys) { $entry[$key] = $Fields[$key] }
-    $line = ConvertTo-Json -InputObject $entry -Compress -Depth 20
-    [IO.File]::AppendAllText($transcript, $line + "`n", $script:ArchonUtf8)
 }
 
 function Close-ReviewStep($Step) {
@@ -67,7 +62,7 @@ function Start-ReviewStep([hashtable]$Spec) {
         model = @{ requested = $Spec.Model }
         effort = $Spec.Effort
     }
-    Write-ReviewEvent 'node_start' @{
+    Write-ArchonRunRecord $Run 'node_start' @{
         step = $Spec.Id; execution = @{ binding = $binding }; evidence = $Spec.Id
         resume_session_id = if ($Spec.SessionId -ne [guid]::Empty) { $Spec.SessionId.ToString() }
     }
@@ -122,7 +117,7 @@ function Receive-ReviewStep($Step) {
         throw 'The implementer returned an empty summary.'
     }
 
-    Write-ReviewEvent 'node_complete' @{
+    Write-ArchonRunRecord $Run 'node_complete' @{
         step = $spec.Id; execution = @{ binding = $Step.Binding }; evidence = $spec.Id
         duration_ms = [math]::Round(($Step.Process.ExitTime.ToUniversalTime() - $Step.Started).TotalMilliseconds)
         session_id = $turn.SessionId; output = $turn.Result; tokens = $turn.Tokens; cost_usd = $turn.CostUsd
@@ -142,7 +137,7 @@ function Invoke-ReviewSteps([hashtable[]]$Specs) {
                 $active.Add((Start-ReviewStep $spec))
             } catch {
                 $failed.Add($spec.Id)
-                Write-ReviewEvent 'node_failed' @{ step = $spec.Id; message = $_.Exception.Message }
+                Write-ArchonRunRecord $Run 'node_failed' @{ step = $spec.Id; message = $_.Exception.Message }
             }
         }
         while ($active.Count) {
@@ -153,7 +148,7 @@ function Invoke-ReviewSteps([hashtable[]]$Specs) {
                 $results[$step.Spec.Id] = Receive-ReviewStep $step
             } catch {
                 $failed.Add($step.Spec.Id)
-                Write-ReviewEvent 'node_failed' @{ step = $step.Spec.Id; message = $_.Exception.Message }
+                Write-ArchonRunRecord $Run 'node_failed' @{ step = $step.Spec.Id; message = $_.Exception.Message }
             } finally {
                 $active.RemoveAt($index)
                 Close-ReviewStep $step
@@ -166,24 +161,21 @@ function Invoke-ReviewSteps([hashtable[]]$Specs) {
     }
 }
 
-$evidence = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidenceRoot)
-$relative = [IO.Path]::GetRelativePath($Workspace, $evidence)
-if (![IO.Path]::IsPathRooted($relative) -and $relative -ne '..' -and
-    !$relative.StartsWith("..$([IO.Path]::DirectorySeparatorChar)", [StringComparison]::Ordinal)) {
-    throw 'Use an evidence directory outside the workspace so evidence stays out of the review.'
+$lease = $null
+$launch = @{ Workspace = $Workspace; Mode = $Mode; Feature = $Feature; ContinueFrom = $ContinueFrom }
+if (!$Run) {
+    $launch.Workspace = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Workspace)
+    $Run = Get-ArchonRunPaths ([guid]::NewGuid()) $EvidenceRoot
+    $lease = Start-ArchonRun $Run $launch
 }
-$runId = [guid]::NewGuid().ToString()
-$runDirectory = Join-Path $evidence $runId
-[void][IO.Directory]::CreateDirectory($runDirectory)
-$transcript = Join-Path $runDirectory 'transcript.jsonl'
-Write-ReviewEvent 'workflow_start' @{
-    workflow_name = 'feature-review'; runner = 'powershell'; version = 1
-    workspace = $Workspace; mode = $Mode; feature = $Feature; vcs_guide = $VcsGuide
-    continue_from = if ($ContinueFrom) { (Get-Item -LiteralPath $ContinueFrom).FullName }
-}
-Write-Host "[workflow] Transcript: $transcript"
+$runDirectory = $Run.Directory
+$transcript = $Run.Transcript
 
 try {
+    if ($lease) { Write-Host "[workflow] Transcript: $transcript" }
+    if ($ContinueFrom) { $launch.ContinueFrom = (Get-Item -LiteralPath $ContinueFrom).FullName }
+    Write-ArchonRunStart $Run $launch $VcsGuide
+
     $aliases = @('reviewer-a', 'reviewer-b')
     if ($Mode -eq 'implement') { $aliases += 'implementer' }
     $models = Get-ReviewModels $aliases
@@ -219,7 +211,7 @@ try {
         }
         $implementer = (Invoke-ReviewSteps @($implementation))[$Mode]
         if ($implementer.Result.status -eq 'blocked') {
-            Write-ReviewEvent 'workflow_complete' @{ status = 'blocked' }
+            Write-ArchonRunRecord $Run 'workflow_complete' @{ status = 'blocked' } -Durable
             Write-Host '[workflow] Implementer blocked. Reviews skipped.'
             return
         }
@@ -248,9 +240,11 @@ try {
         }
     }
     $null = Invoke-ReviewSteps $crossCheckSpecs
-    Write-ReviewEvent 'workflow_complete' @{ status = 'completed' }
+    Write-ArchonRunRecord $Run 'workflow_complete' @{ status = 'completed' } -Durable
     Write-Host '[workflow] Completed feature-review'
 } catch {
-    Write-ReviewEvent 'workflow_failed' @{ message = $_.Exception.Message }
+    if ($lease) { Write-ArchonRunFailure $Run $launch $_.Exception.Message }
     throw
+} finally {
+    if ($lease) { $lease.Dispose() }
 }

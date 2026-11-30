@@ -14,11 +14,17 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Continue')][string]$Corrections,
     # Git only: also review commits since the branch split from this revision, such as main.
     [string]$Base,
-    [string]$EvidenceRoot = (Join-Path $HOME '.archon-review/runs')
+    [string]$EvidenceRoot = (Join-Path $HOME '.archon-review/runs'),
+    [guid]$RunId = [guid]::NewGuid()
 )
 
 $ErrorActionPreference = 'Stop'
-$root = (Get-Item -LiteralPath $Workspace).FullName
+. (Join-Path $PSScriptRoot 'scripts/ArchonRun.ps1')
+
+$mode = switch ($PSCmdlet.ParameterSetName) { 'Review' { 'review' } 'Continue' { 'continue' } default { 'implement' } }
+$workspacePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Workspace)
+$run = Get-ArchonRunPaths $RunId $EvidenceRoot
+$launch = @{ Workspace = $workspacePath; Mode = $mode; Feature = $Feature; ContinueFrom = $ContinueFrom }
 
 # Windows PowerShell turns native stderr into errors under 'Stop', so probe git leniently.
 function Invoke-Git([string[]]$Arguments) {
@@ -27,51 +33,61 @@ function Invoke-Git([string[]]$Arguments) {
     if ($LASTEXITCODE -eq 0) { ($output | Select-Object -First 1) }
 }
 
-# Check Plastic first: a Plastic workspace can also contain an empty .git folder.
-if (Test-Path -LiteralPath (Join-Path $root '.plastic') -PathType Container) {
-    if ($Base) { throw 'Use -Base only in a git repository.' }
-    $vcsGuide = 'This is a Plastic SCM workspace. Review every pending change, including added, moved, ' +
-        'and deleted files. Do not use cm diff with a workspace file path because it opens a graphical diff. ' +
-        'cm cat reads base revisions.'
-} else {
-    $topLevel = Invoke-Git @('rev-parse', '--show-toplevel')
-    if (-not $topLevel -or [IO.Path]::GetFullPath($topLevel).TrimEnd('\', '/') -ine $root.TrimEnd('\', '/')) {
-        throw 'Use the root of a Plastic workspace or a git repository.'
-    }
-    if ($Base) {
-        if ($Base.StartsWith('-')) { throw "Use a revision name for -Base. Base=$Base" }
-        $mergeBase = Invoke-Git @('merge-base', 'HEAD', $Base)
-        if (-not $mergeBase) { throw "The base revision has no merge base with HEAD. Base=$Base" }
-        $vcsGuide = "This is a git repository. Review every change since merge base $mergeBase with $Base, " +
-            'committed and uncommitted, including untracked files, changes inside submodules, and submodule ' +
-            'commits since the pointer recorded at the merge base.'
+$lease = Start-ArchonRun $run $launch
+try {
+    Write-Host "[workflow] Transcript: $($run.Transcript)"
+    $root = (Get-Item -LiteralPath $workspacePath).FullName
+
+    # Check Plastic first: a Plastic workspace can also contain an empty .git folder.
+    if (Test-Path -LiteralPath (Join-Path $root '.plastic') -PathType Container) {
+        if ($Base) { throw 'Use -Base only in a git repository.' }
+        $vcsGuide = 'This is a Plastic SCM workspace. Review every pending change, including added, moved, ' +
+            'and deleted files. Do not use cm diff with a workspace file path because it opens a graphical diff. ' +
+            'cm cat reads base revisions.'
     } else {
-        $vcsGuide = 'This is a git repository. Review every uncommitted change against HEAD: tracked edits, ' +
-            'untracked files, and changes inside submodules, including new files there.'
+        $topLevel = Invoke-Git @('rev-parse', '--show-toplevel')
+        if (-not $topLevel -or [IO.Path]::GetFullPath($topLevel).TrimEnd('\', '/') -ine $root.TrimEnd('\', '/')) {
+            throw 'Use the root of a Plastic workspace or a git repository.'
+        }
+        if ($Base) {
+            if ($Base.StartsWith('-')) { throw "Use a revision name for -Base. Base=$Base" }
+            $mergeBase = Invoke-Git @('merge-base', 'HEAD', $Base)
+            if (-not $mergeBase) { throw "The base revision has no merge base with HEAD. Base=$Base" }
+            $vcsGuide = "This is a git repository. Review every change since merge base $mergeBase with $Base, " +
+                'committed and uncommitted, including untracked files, changes inside submodules, and submodule ' +
+                'commits since the pointer recorded at the merge base.'
+        } else {
+            $vcsGuide = 'This is a git repository. Review every uncommitted change against HEAD: tracked edits, ' +
+                'untracked files, and changes inside submodules, including new files there.'
+        }
+        $vcsGuide += ' Plain git diff omits untracked files, and git status and git diff show a changed submodule ' +
+            'as a single line.'
     }
-    $vcsGuide += ' Plain git diff omits untracked files, and git status and git diff show a changed submodule ' +
-        'as a single line.'
-}
 
-if ([string]::IsNullOrWhiteSpace($Feature)) {
-    if (-not $ReviewPending) { throw 'Supply a feature description.' }
-    $Feature = if ($Base) { "Review the changes since $Base for actionable issues." }
-        else { 'Review the existing uncommitted changes for actionable issues.' }
-}
-$mode = switch ($PSCmdlet.ParameterSetName) { 'Review' { 'review' } 'Continue' { 'continue' } default { 'implement' } }
-$sourceImplementer = $null
-if ($mode -eq 'continue') {
-    if ([string]::IsNullOrWhiteSpace($Corrections)) { throw 'Supply the corrections for the implementer.' }
-    $source = & (Join-Path $PSScriptRoot 'scripts\Get-ArchonRunReport.ps1') -Transcript $ContinueFrom -Workspace $root |
-        ConvertFrom-Json
-    $sourceImplementer = $source.Implementer
-    if (-not $source.Completed) { throw "The earlier run has not completed. RunId=$($source.RunId)" }
-    if (-not $sourceImplementer.SessionId -or -not $sourceImplementer.Provider -or
-        -not $sourceImplementer.Model -or -not $sourceImplementer.Effort) {
-        throw "The earlier run has no implementer session to continue. RunId=$($source.RunId), Note=$($sourceImplementer.Note)"
+    if ([string]::IsNullOrWhiteSpace($Feature)) {
+        if (-not $ReviewPending) { throw 'Supply a feature description.' }
+        $Feature = if ($Base) { "Review the changes since $Base for actionable issues." }
+            else { 'Review the existing uncommitted changes for actionable issues.' }
     }
-}
+    $sourceImplementer = $null
+    if ($mode -eq 'continue') {
+        if ([string]::IsNullOrWhiteSpace($Corrections)) { throw 'Supply the corrections for the implementer.' }
+        $source = & (Join-Path $PSScriptRoot 'scripts\Get-ArchonRunReport.ps1') -Transcript $ContinueFrom -Workspace $root |
+            ConvertFrom-Json
+        $sourceImplementer = $source.Implementer
+        if (-not $source.Completed) { throw "The earlier run has not completed. RunId=$($source.RunId)" }
+        if (-not $sourceImplementer.SessionId -or -not $sourceImplementer.Provider -or
+            -not $sourceImplementer.Model -or -not $sourceImplementer.Effort) {
+            throw "The earlier run has no implementer session to continue. RunId=$($source.RunId), Note=$($sourceImplementer.Note)"
+        }
+    }
 
-& (Join-Path $PSScriptRoot 'scripts/Invoke-FeatureReview.ps1') -Workspace $root -Mode $mode `
-    -Feature $Feature -VcsGuide $vcsGuide -Corrections $Corrections -SourceImplementer $sourceImplementer `
-    -ContinueFrom $ContinueFrom -EvidenceRoot $EvidenceRoot
+    & (Join-Path $PSScriptRoot 'scripts/Invoke-FeatureReview.ps1') -Workspace $root -Mode $mode `
+        -Feature $Feature -VcsGuide $vcsGuide -Corrections $Corrections -SourceImplementer $sourceImplementer `
+        -ContinueFrom $ContinueFrom -EvidenceRoot $EvidenceRoot -Run $run
+} catch {
+    Write-ArchonRunFailure $run $launch $_.Exception.Message
+    throw
+} finally {
+    $lease.Dispose()
+}
