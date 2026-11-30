@@ -1,31 +1,30 @@
-# Archon review
+# Feature review
 
-This repository contains the archon-review skill that implements or reviews changes in a Git or Plastic SCM workspace. Two reviewers review the changes independently and then cross-check each other's findings.
+This repository contains the feature-review skill that implements or reviews changes in a Git or Plastic SCM workspace. Two reviewers review the changes independently and then cross-check each other's findings.
 
 - [SKILL.md](SKILL.md) defines how to run the skill and report its results.
-- [Invoke-ArchonReview.ps1](Invoke-ArchonReview.ps1) launches the PowerShell pipeline in the target workspace.
-- [scripts/Invoke-FeatureReview.ps1](scripts/Invoke-FeatureReview.ps1) runs the provider CLIs and records evidence.
+- [Invoke-FeatureReview.ps1](Invoke-FeatureReview.ps1) launches the PowerShell pipeline in the target workspace.
+- [scripts/Invoke-ReviewPipeline.ps1](scripts/Invoke-ReviewPipeline.ps1) runs the provider CLIs and records evidence.
 - [scripts/FeatureReviewPrompts.psd1](scripts/FeatureReviewPrompts.psd1) defines the prompts and schemas.
-- [.archon/workflows/feature-review.yaml](.archon/workflows/feature-review.yaml) defines the historical Archon workflow.
 - [models.yaml](models.yaml) maps workflow aliases to providers, models, and effort settings.
-- [scripts/](scripts/) contains shared session helpers, the continuation runner, and the run report.
+- [scripts/](scripts/) contains the provider helpers and run reporting and monitoring commands.
 - [docs/](docs/) contains design notes.
 
 ## Dogfooding
 
-Develop in `C:\Develop\archon-review`, with implement-ticket cloned beside it at `C:\Develop\implement-ticket`. Do not rename either folder: implement-ticket's `scripts/Get-RoundFindings.ps1` resolves the report through `..\..\archon-review` relative to its own script folder.
+Use the existing development checkout under `C:\Develop`, beside `C:\Develop\implement-ticket`. Keep both folder names. implement-ticket's `scripts/Get-RoundFindings.ps1` resolves the report relative to its own script folder.
 
-Dogfooding runs use the installed copies in `C:\Users\User\.agents\skills\archon-review` and `C:\Users\User\.agents\skills\implement-ticket`. Claude Code accesses them through the links in `C:\Users\User\.claude\skills`. Treat the installed copies as read-only. The user commits and pushes from the dev clones, then updates the installed copies with `git pull`.
+Dogfooding runs use the existing installed checkouts under `C:\Users\User\.agents\skills`. Claude Code accesses them through the links in `C:\Users\User\.claude\skills`. Treat the installed copies as read-only. The user commits and pushes from the dev clones, then updates the installed copies with `git pull`.
 
-A run uses the installed copy's prompts, `models.yaml`, and scripts, even when the target workspace is `C:\Develop\archon-review`.
+A run uses the installed copy's prompts, `models.yaml`, and scripts, even when the target workspace is the development checkout.
 
 ## PowerShell compatibility
 
-`Invoke-ArchonReview.ps1` requires PowerShell 7.3 or later. Every script that a workflow bash node runs through `powershell.exe`, and every script it calls or dot-sources, must also run under Windows PowerShell 5.1. Today that means `scripts/Resume-ArchonImplementer.ps1` (the `continue` node) and `scripts/ArchonSession.ps1`, which it dot-sources.
+The launcher and scripts require PowerShell 7.3 or later.
 
 ## Report contract with implement-ticket
 
-implement-ticket's `scripts/Get-RoundFindings.ps1` consumes JSON from [scripts/Get-ArchonRunReport.ps1](scripts/Get-ArchonRunReport.ps1). It reads `RunId`, `Completed`, `Transcript`, `Problems`, `MissingReviewOutputs`, `Implementer`, and `Findings`. The whole `Implementer` object is part of the contract and passes through unchanged. The round loop uses `Status` and `Questions`. The handover uses `Summary`, `Assumptions`, and `Questions`.
+implement-ticket's `scripts/Get-RoundFindings.ps1` consumes JSON from [scripts/Get-ReviewRunReport.ps1](scripts/Get-ReviewRunReport.ps1). It reads `RunId`, `Completed`, `Transcript`, `Problems`, `MissingReviewOutputs`, `Implementer`, and `Findings`. The whole `Implementer` object is part of the contract and passes through unchanged. The round loop uses `Status` and `Questions`. The handover uses `Summary`, `Assumptions`, and `Questions`.
 
 For each finding in the current two-reviewer report, the consumer reads `Origin`, `AssessedBy`, `Id`, `Location`, `Evidence`, `Impact`, `ProposedFix`, `ProposedPriority`, `Verdict`, `PeerPriority`, and `PeerRationale`. The consumer also accepts findings with a precomputed `Priority`. For that shape it reads `Key`, `Location`, `Evidence`, `Impact`, `ProposedFix`, `Priority`, `Votes`, and `Assessments`.
 
@@ -43,11 +42,12 @@ In pipeline tests, use provider logs to check the first model request of each tu
 
 ## Verification and workspace rules
 
-There is no test suite. Use these checks for the files you change.
+Use these checks for the files you change.
 
-- Parse every changed `.ps1` with `[System.Management.Automation.Language.Parser]::ParseFile` and check the parse errors. Repeat under Windows PowerShell 5.1 for scripts that must support it.
+- Parse every changed `.ps1` with `[System.Management.Automation.Language.Parser]::ParseFile` and check the parse errors.
 - Parse-check every changed YAML file.
-- If useful, run `scripts/Get-ArchonRunReport.ps1` read-only with an existing `-Transcript` and the original `-Workspace`. The PowerShell runner saves its transcripts under `$HOME/.archon-review/runs`. Historical Archon transcripts for dev clones are in `C:\Users\User\.archon\workspaces\_folder\<folder name>\logs\*.jsonl`. Their workspace is `C:\Develop\<folder name>`.
+- Run `pwsh -NoProfile -File scripts/Test-ReviewRunWait.ps1` for the local monitoring and report fixtures.
+- If useful, run `scripts/Get-ReviewRunReport.ps1` read-only with an existing PowerShell `-Transcript` and the original `-Workspace`. New runs save transcripts under `$HOME/.feature-review/runs`.
 
 List any applicable checks in your response for the user to run.
 

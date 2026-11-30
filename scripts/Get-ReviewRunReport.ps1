@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'ArchonSession.ps1')
+. (Join-Path $PSScriptRoot 'ReviewSession.ps1')
 $log = Get-Item -LiteralPath $Transcript
 $lines = @(Get-Content -LiteralPath $log.FullName -Encoding UTF8)
 $start = $null
@@ -17,29 +17,29 @@ $events = @(for ($i = 0; $i -lt $lines.Count; $i++) {
     try {
         $event = ConvertFrom-Json -InputObject $lines[$i]
     } catch {
-        if ($start.runner -ceq 'powershell' -and $i -eq $lines.Count - 1) {
+        if ($start -and $i -eq $lines.Count - 1) {
             $truncated = $true
             break
         }
         throw
     }
-    if (!$start -and $event.type -ceq 'workflow_start') { $start = $event }
+    if (!$start -and $event.type -ceq 'workflow_start') {
+        if ($event.workflow_name -cne 'feature-review' -or $event.runner -cne 'powershell') {
+            throw 'Use the JSONL transcript of a PowerShell feature-review run.'
+        }
+        if ($event.version -ne 1) { throw "Unsupported PowerShell transcript version. Version=$($event.version)" }
+        $start = $event
+    }
     $event
 })
-if (-not $start -or $start.workflow_name -ne 'feature-review') {
-    throw 'Use the JSONL transcript of a feature-review run.'
-}
+if (!$start) { throw 'The PowerShell transcript has no run start record.' }
 $runId = [guid]::Empty
-if (-not [guid]::TryParse($start.workflow_id, [ref]$runId)) { throw 'The Archon run ID is missing or invalid.' }
+if (-not [guid]::TryParse($start.workflow_id, [ref]$runId)) { throw 'The run ID is missing or invalid.' }
 $done = $events | Where-Object type -eq 'workflow_complete' | Select-Object -Last 1
-$native = $start.runner -ceq 'powershell'
-if ($native) {
-    if ($start.version -ne 1) { throw "Unsupported PowerShell transcript version. Version=$($start.version)" }
-    $root = (Get-Item -LiteralPath $Workspace).FullName
-    $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
-    if (![string]::Equals($root, $start.workspace, $comparison)) {
-        throw "The run belongs to a different workspace. Workspace=$($start.workspace)"
-    }
+$root = (Get-Item -LiteralPath $Workspace).FullName
+$comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+if (![string]::Equals($root, $start.workspace, $comparison)) {
+    throw "The run belongs to a different workspace. Workspace=$($start.workspace)"
 }
 
 # Providers bill each kind of token at its own rate, so the report keeps them apart and gives no
@@ -70,55 +70,9 @@ function Get-UsageDelta($Total, $Prior) {
 
 $expected = @{ review_a = 'findings'; review_b = 'findings'; cross_check_a = 'assessments'; cross_check_b = 'assessments' }
 $outputs = @{}
-$implementOutput = $null
-if ($native) {
-    foreach ($node in $events | Where-Object type -eq 'node_complete') {
-        if ($node.output) { $outputs[$node.step] = $node.output }
-    }
-    $implementOutput = $outputs['implement']
-} else {
-    $artifactDir = Join-Path $log.Directory.Parent.FullName "artifacts\runs\$runId"
-    foreach ($id in @('cross_check_a', 'cross_check_b')) {
-        $file = Join-Path $artifactDir "cross-checks\$id.json"
-        if (Test-Path -LiteralPath $file -PathType Leaf) {
-            $saved = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($saved.PSObject.Properties['assessments']) { $outputs[$id] = $saved }
-        }
-    }
-    $continueFile = Join-Path $artifactDir 'implementer\continue.json'
-    if (Test-Path -LiteralPath $continueFile -PathType Leaf) {
-        $saved = Get-Content -LiteralPath $continueFile -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($saved.PSObject.Properties['status']) { $outputs['continue'] = $saved }
-    }
-    # Historical Archon runs save structured outputs in cumulative node snapshots.
-    $snapshotDir = Join-Path $artifactDir '.archon\node-outcomes'
-    if (Test-Path -LiteralPath $snapshotDir -PathType Container) {
-        foreach ($file in (Get-ChildItem -LiteralPath $snapshotDir -File -Filter '*.json' | Sort-Object LastWriteTimeUtc -Descending)) {
-            $snapshot = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($snapshot.run_id -ne $start.workflow_id) { continue }
-            foreach ($node in $snapshot.nodes) {
-                $id = $node.node_id
-                if ($id -eq 'implement' -and !$implementOutput -and $node.state -eq 'completed' -and
-                    $node.output.PSObject.Properties['status']) {
-                    $implementOutput = $node.output
-                }
-                if ($id -and $expected.ContainsKey($id) -and -not $outputs.ContainsKey($id) -and
-                    $node.state -eq 'completed' -and $null -ne $node.output -and $node.output.PSObject.Properties[$expected[$id]]) {
-                    $outputs[$id] = $node.output
-                }
-            }
-            if ($outputs.Count -eq $expected.Count -and $implementOutput) { break }
-        }
-    }
-    # A blocked implementer starts no later node, so no snapshot holds its answer.
-    if (!$implementOutput) {
-        $lastMessage = ($events | Where-Object { $_.step -eq 'implement' -and $_.event.type -eq 'agent_message_chunk' } |
-            Select-Object -Last 1).event.text
-        if ($lastMessage) {
-            try { $parsed = $lastMessage | ConvertFrom-Json -ErrorAction Stop } catch { $parsed = $null }
-            if ($parsed -and $parsed.PSObject.Properties['status']) { $implementOutput = $parsed }
-        }
-    }
+$completedNodes = @($events | Where-Object type -eq 'node_complete')
+foreach ($node in $completedNodes) {
+    if ($node.output) { $outputs[$node.step] = $node.output }
 }
 
 # Every finding carries the peer's verdict, so disputed and unassessed findings stay visible.
@@ -147,19 +101,16 @@ $findings = @(foreach ($origin in @('a', 'b')) {
     }
 })
 
-$steps = @(foreach ($node in ($events | Where-Object type -eq 'node_complete')) {
+$steps = @(foreach ($node in $completedNodes) {
     $binding = $node.execution.binding
-    $resumeTurn = $outputs[$node.step].telemetry
-    if (!$binding.provider -and !$resumeTurn) { continue }
-    $model = $binding.model
-    $durationMs = if ($resumeTurn) { $resumeTurn.duration_ms } else { $node.duration_ms }
+    if (!$binding.provider) { continue }
     [pscustomobject]@{
         Step = $node.step
-        Provider = if ($resumeTurn) { $resumeTurn.provider } else { $binding.provider }
-        Model = if ($resumeTurn) { $resumeTurn.model } elseif ($model.resolved.value) { $model.resolved.value } else { $model.requested }
-        DurationSeconds = $(if ($null -ne $durationMs) { [math]::Round($durationMs / 1000, 3) })
-        Tokens = if ($resumeTurn) { Read-TokenUsage $resumeTurn.tokens } else { Read-TokenUsage $node.tokens }
-        RecordedUsd = if ($resumeTurn) { $resumeTurn.cost_usd } else { $node.cost_usd }
+        Provider = $binding.provider
+        Model = $binding.model.requested
+        DurationSeconds = $(if ($null -ne $node.duration_ms) { [math]::Round($node.duration_ms / 1000, 3) })
+        Tokens = Read-TokenUsage $node.tokens
+        RecordedUsd = $node.cost_usd
         FindingsCount = $(if ($outputs[$node.step] -and $expected[$node.step] -eq 'findings') { @($outputs[$node.step].findings).Count })
         AssessmentsCount = $(if ($outputs[$node.step] -and $expected[$node.step] -eq 'assessments') { @($outputs[$node.step].assessments).Count })
         UsageNote = $null
@@ -170,7 +121,7 @@ $steps = @(foreach ($node in ($events | Where-Object type -eq 'node_complete')) 
 # Subtract the session's earlier turns so each resumed step shows its own usage.
 $problems = [Collections.Generic.List[string]]::new()
 if ($truncated) { $problems.Add('The final transcript record is incomplete. The report uses the complete records.') }
-if ($native -and !$done) {
+if (!$done) {
     $failures = @($events | Where-Object type -eq 'node_failed')
     foreach ($failure in $failures) { $problems.Add("$($failure.step): $($failure.message)") }
     if (!$failures.Count -and !$truncated) {
@@ -200,7 +151,6 @@ function Set-ResumedTurnUsage($Step, $PriorTokens, $PriorUsd, [string]$PriorLabe
             $Step.Tokens = $turn
             $Step.UsageNote = "Tokens derived: session total minus $PriorLabel."
         } elseif ($below) {
-            # A forked session can report only its own turn, which then uses less than the review.
             $Step.UsageNote = "Tokens are this turn's own; some counts are below those of $PriorLabel."
         } elseif ($Step.Tokens) {
             $Step.UsageNote = "Tokens are the session total, including $PriorLabel."
@@ -211,7 +161,6 @@ function Set-ResumedTurnUsage($Step, $PriorTokens, $PriorUsd, [string]$PriorLabe
             $Step.RecordedUsd = [decimal]$Step.RecordedUsd - [decimal]$PriorUsd
             $Step.UsageNote = "Cost derived: session total minus $PriorLabel."
         } elseif ($null -ne $PriorUsd) {
-            # A forked session can report only its own turn, which then costs less than the review.
             $Step.UsageNote = "Cost is this turn's own; it is below the cost of $PriorLabel."
         } else {
             $Step.UsageNote = "Cost is the session total, including $PriorLabel."
@@ -220,58 +169,35 @@ function Set-ResumedTurnUsage($Step, $PriorTokens, $PriorUsd, [string]$PriorLabe
     }
 }
 foreach ($check in @($steps | Where-Object { $_.Step -like 'cross_check_*' })) {
-    if ($outputs[$check.Step].telemetry.skipped) {
-        $check.UsageNote = 'Skipped: the peer reported no findings, so no provider turn ran.'
-        continue
-    }
     $reviewStep = 'review_' + $check.Step.Substring($check.Step.Length - 1)
     $review = $steps | Where-Object Step -eq $reviewStep | Select-Object -First 1
     Set-ResumedTurnUsage $check $review.Tokens $review.RecordedUsd $reviewStep
 }
-# The continue step's earlier turns ran in earlier runs, so it recorded their usage itself.
-$continueTelemetry = $outputs['continue'].telemetry
-if ($native) {
-    $continueTelemetry = $events | Where-Object { $_.type -eq 'node_complete' -and $_.step -eq 'continue' } |
-        Select-Object -Last 1
-}
+# The continue step records the session's usage before the turn.
+$continueNode = $completedNodes | Where-Object step -eq 'continue' | Select-Object -Last 1
 foreach ($step in @($steps | Where-Object Step -eq 'continue')) {
-    Set-ResumedTurnUsage $step (Read-TokenUsage $continueTelemetry.prior_tokens) $continueTelemetry.prior_cost_usd 'the earlier implementer turns'
+    Set-ResumedTurnUsage $step (Read-TokenUsage $continueNode.prior_tokens) $continueNode.prior_cost_usd 'the earlier implementer turns'
 }
 
-$tokenTotals = Read-TokenUsage $done.tokens
-$recordedUsd = $done.cost_usd
-$tokenFields = $script:TokenFields
+$tokenTotals = [ordered]@{}
 $missingTokenSteps = [ordered]@{}
-foreach ($field in $tokenFields) {
+foreach ($field in $script:TokenFields) {
+    $known = @($steps | ForEach-Object { $_.Tokens.$field } | Where-Object { $null -ne $_ })
+    $tokenTotals[$field] = if ($known.Count) { [long](($known | Measure-Object -Sum).Sum) }
     $missingTokenSteps[$field] = @($steps | Where-Object { $null -eq $_.Tokens.$field } | ForEach-Object Step)
 }
-if ($native -or ($done -and @($steps | Where-Object { $_.Step -like 'cross_check_*' -or $_.Step -eq 'continue' }).Count)) {
-    # Sum the steps after adjusting resumed session usage.
-    $tokenTotals = [ordered]@{}
-    foreach ($field in $tokenFields) {
-        $known = @($steps | ForEach-Object { $_.Tokens.$field } | Where-Object { $null -ne $_ })
-        $tokenTotals[$field] = if ($known.Count) { [long](($known | Measure-Object -Sum).Sum) }
-    }
-    $costs = @($steps | ForEach-Object RecordedUsd | Where-Object { $null -ne $_ })
-    $recordedUsd = if ($costs.Count) {
-        $totalCost = [decimal]0
-        foreach ($cost in $costs) { $totalCost += [decimal]$cost }
-        $totalCost
-    }
+$costs = @($steps | ForEach-Object RecordedUsd | Where-Object { $null -ne $_ })
+$recordedUsd = if ($costs.Count) {
+    $totalCost = [decimal]0
+    foreach ($cost in $costs) { $totalCost += [decimal]$cost }
+    $totalCost
 }
 
-# Resuming the implementer's own session lets the user ask why it wrote the code as it did, and
-# lets a later run continue it with corrections. A continue step recorded its session itself;
-# for the implement step, the transcript keeps only a session ID prefix, so the full ID comes
-# from Archon's run record.
+# The transcript records the full session ID for follow-up questions and corrections.
 $implementer = $null
-$implementNode = $events | Where-Object { $_.type -eq 'node_complete' -and $_.step -in @('implement', 'continue') } |
-    Select-Object -Last 1
+$implementNode = $completedNodes | Where-Object step -in @('implement', 'continue') | Select-Object -Last 1
 if ($implementNode) {
-    $root = (Get-Item -LiteralPath $Workspace).FullName
-    $continued = $implementNode.step -eq 'continue'
-    $legacyContinue = $continued -and !$native
-    if ($continued) { $implementOutput = $outputs['continue'] }
+    $implementOutput = $implementNode.output
     $binding = $implementNode.execution.binding
     # A blocked implementer skips the review; the user answers its questions by rerunning.
     $implementer = [pscustomobject]@{
@@ -280,14 +206,14 @@ if ($implementNode) {
         Summary = $implementOutput.summary
         Assumptions = @($implementOutput.assumptions | Where-Object { $_ })
         Questions = @($implementOutput.questions | Where-Object { $_ })
-        Provider = if ($legacyContinue) { $continueTelemetry.provider } else { $binding.provider }
-        Model = if ($legacyContinue) { $continueTelemetry.model } else { $binding.model.requested }
-        Effort = if ($legacyContinue) { $continueTelemetry.effort } else { $binding.effort }
-        SessionId = $(if ($native) { $implementNode.session_id } elseif ($continued) { $continueTelemetry.session_id })
+        Provider = $binding.provider
+        Model = $binding.model.requested
+        Effort = $binding.effort
+        SessionId = $implementNode.session_id
         # Usage to date of the whole session, which a later continuation subtracts from its own.
         SessionUsage = [pscustomobject]@{
-            Tokens = if ($legacyContinue) { $continueTelemetry.tokens } else { $implementNode.tokens }
-            CostUsd = if ($legacyContinue) { $continueTelemetry.cost_usd } else { $implementNode.cost_usd }
+            Tokens = $implementNode.tokens
+            CostUsd = $implementNode.cost_usd
         }
         ResumeCommand = $null
         # The shell ResumeCommand is written for: powershell on Windows, bash (or zsh) elsewhere.
@@ -295,17 +221,8 @@ if ($implementNode) {
         Note = $null
     }
     if (!$implementOutput) { $problems.Add('The implementer''s answer is missing, so its status is unknown.') }
-    if (!$native -and !$continued) {
-        $run = Get-ArchonRunRecord $runId $root
-        if (!$run) {
-            $implementer.Note = "Archon has no record of this run for the workspace. Workspace=$root"
-        } else {
-            $node = $run.nodes | Where-Object nodeId -ceq 'implement' | Select-Object -First 1
-            $implementer.SessionId = Find-ArchonSessionId $node $binding
-            if (!$implementer.SessionId) { $implementer.Note = 'The implementer session ID is missing or ambiguous.' }
-        }
-    } elseif (!$implementer.SessionId) {
-        $implementer.Note = 'The continue step did not record the implementer session.'
+    if (!$implementer.SessionId) {
+        $implementer.Note = "The $($implementNode.step) step did not record the implementer session."
     }
     if ($implementer.SessionId -and $implementer.Status -ne 'blocked') {
         # The user pastes the command into their own shell: PowerShell on Windows, a POSIX shell elsewhere.
@@ -325,12 +242,10 @@ if ($implementNode) {
             # Claude finds a session from the directory it ran in. Plan mode keeps it read-only.
             $cd = if ($IsWindows) { "Set-Location -LiteralPath $quotedRoot;" } else { "cd $quotedRoot &&" }
             $claude = 'claude'
-            if ($native) {
-                $claudePath = Get-ClaudeExecutable
-                if ($claudePath) {
-                    $call = if ($IsWindows) { '& ' } else { '' }
-                    $claude = "$call$(Format-ShellLiteral $claudePath)"
-                }
+            $claudePath = Get-ClaudeExecutable
+            if ($claudePath) {
+                $call = if ($IsWindows) { '& ' } else { '' }
+                $claude = "$call$(Format-ShellLiteral $claudePath)"
             }
             $command = "$cd $claude --resume $($implementer.SessionId) --permission-mode plan"
             if ($implementer.Model) { $command += " --model $($implementer.Model)" }

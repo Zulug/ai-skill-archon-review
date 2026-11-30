@@ -3,12 +3,12 @@
 param()
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'ArchonRun.ps1')
-$watch = Join-Path $PSScriptRoot 'Watch-ArchonRun.ps1'
-$getStatus = Join-Path $PSScriptRoot 'Get-ArchonRunStatus.ps1'
-$getReport = Join-Path $PSScriptRoot 'Get-ArchonRunReport.ps1'
+. (Join-Path $PSScriptRoot 'ReviewRun.ps1')
+$watch = Join-Path $PSScriptRoot 'Watch-ReviewRun.ps1'
+$getStatus = Join-Path $PSScriptRoot 'Get-ReviewRunStatus.ps1'
+$getReport = Join-Path $PSScriptRoot 'Get-ReviewRunReport.ps1'
 $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
-$evidence = Join-Path $tempRoot "archon-wait-test-$([guid]::NewGuid())"
+$evidence = Join-Path $tempRoot "feature-review-wait-test-$([guid]::NewGuid())"
 $workspace = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..')).FullName
 $jobs = [Collections.Generic.List[object]]::new()
 
@@ -44,20 +44,27 @@ $outputs = @{
 }
 
 try {
-    $run = Get-ArchonRunPaths ([guid]::NewGuid()) $evidence
+    $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
     $attach = @{ RunId = $run.RunId; EvidenceRoot = $evidence }
     Assert-True ($null -eq (& $watch @attach -TimeoutSeconds 1)) 'An attach before launch should time out silently.'
     $status = & $getStatus @attach | ConvertFrom-Json
     Assert-True ($status.State -ceq 'awaiting_launch' -and ![IO.Directory]::Exists($run.Directory)) 'Attach or status created a run.'
 
-    $lease = Start-ArchonRun $run $launch
+    [void][IO.Directory]::CreateDirectory($evidence)
+    $unsupportedTranscript = Join-Path $evidence 'unsupported.jsonl'
+    $start = @{ type = 'workflow_start'; workflow_id = $run.RunId; workflow_name = 'feature-review' }
+    Set-Content -LiteralPath $unsupportedTranscript -Value (ConvertTo-Json -InputObject $start -Compress)
+    $reportError = try { & $getReport -Transcript $unsupportedTranscript -Workspace $workspace } catch { $_.Exception.Message }
+    Assert-True ($reportError -ceq 'Use the JSONL transcript of a PowerShell feature-review run.') 'The report accepted a transcript from another runner.'
+
+    $lease = Start-ReviewRun $run $launch
     try {
         $status = & $getStatus @attach | ConvertFrom-Json
         Assert-True ($status.State -ceq 'running' -and !$status.Event) 'An active launch without a transcript appeared terminal.'
-        Write-ArchonRunStart $run $launch 'fixture guide'
+        Write-ReviewRunStart $run $launch 'fixture guide'
         foreach ($stage in $timeline) {
-            foreach ($step in $stage.Done) { Write-ArchonRunRecord $run 'node_complete' @{ step = $step; output = $outputs[$step] } }
-            foreach ($step in $stage.Start) { Write-ArchonRunRecord $run 'node_start' @{ step = $step } }
+            foreach ($step in $stage.Done) { Write-ReviewRunRecord $run 'node_complete' @{ step = $step; output = $outputs[$step] } }
+            foreach ($step in $stage.Start) { Write-ReviewRunRecord $run 'node_start' @{ step = $step } }
             if ($stage.At -eq 75) {
                 $status = & $getStatus @attach | ConvertFrom-Json
                 Assert-True ($status.State -ceq 'running' -and ($status.Steps.State -join ',') -ceq 'complete,start,start') 'Status lost parallel step progress.'
@@ -69,7 +76,7 @@ try {
                     }))
                 }
             }
-            if ($stage.Terminal) { Write-ArchonRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable }
+            if ($stage.Terminal) { Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable }
         }
         Assert-True ($null -eq (& $watch @attach -TimeoutSeconds 1)) 'The watcher published while the launcher held its lease.'
     } finally {
@@ -86,27 +93,27 @@ try {
     $status = & $getStatus @attach | ConvertFrom-Json
     Assert-True ($status.State -ceq 'terminal' -and $status.Event.EventId -ceq "$($run.RunId)/terminal") 'Status did not recover the missed event.'
     $duplicateRejected = $false
-    try { (Start-ArchonRun $run $launch).Dispose() } catch { $duplicateRejected = $true }
+    try { (Start-ReviewRun $run $launch).Dispose() } catch { $duplicateRejected = $true }
     Assert-True ($duplicateRejected -and (& $watch @attach -TimeoutSeconds 1) -ceq $eventLine) 'A repeated launch changed the run.'
 
     foreach ($scenario in 'failed', 'early', 'incomplete', 'blocked', 'interrupted_before_start') {
-        $run = Get-ArchonRunPaths ([guid]::NewGuid()) $evidence
-        $lease = Start-ArchonRun $run $launch
+        $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        $lease = Start-ReviewRun $run $launch
         try {
-            if ($scenario -notin 'early', 'interrupted_before_start') { Write-ArchonRunStart $run $launch }
+            if ($scenario -notin 'early', 'interrupted_before_start') { Write-ReviewRunStart $run $launch }
             switch ($scenario) {
                 'failed' {
-                    Write-ArchonRunRecord $run 'node_failed' @{ step = 'review_a'; message = 'Fixture provider failure.' }
-                    Write-ArchonRunFailure $run $launch 'Failed steps: review_a.'
+                    Write-ReviewRunRecord $run 'node_failed' @{ step = 'review_a'; message = 'Fixture provider failure.' }
+                    Write-ReviewRunFailure $run $launch 'Failed steps: review_a.'
                 }
-                'early' { Write-ArchonRunFailure $run $launch 'Fixture setup failure.' }
-                'incomplete' { Write-ArchonRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable }
+                'early' { Write-ReviewRunFailure $run $launch 'Fixture setup failure.' }
+                'incomplete' { Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable }
                 'blocked' {
-                    Write-ArchonRunRecord $run 'node_complete' @{
+                    Write-ReviewRunRecord $run 'node_complete' @{
                         step = 'implement'
                         output = @{ status = 'blocked'; summary = 'Fixture decision needed'; assumptions = @(); questions = @('Which option?') }
                     }
-                    Write-ArchonRunRecord $run 'workflow_complete' @{ status = 'blocked' } -Durable
+                    Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'blocked' } -Durable
                 }
             }
         } finally {
@@ -125,14 +132,14 @@ try {
         }
     }
 
-    $run = Get-ArchonRunPaths ([guid]::NewGuid()) $evidence
+    $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
     $owner = Start-Job -ArgumentList $PSScriptRoot, $run, $launch -ScriptBlock {
         param($scripts, $run, $launch)
         $ErrorActionPreference = 'Stop'
-        . (Join-Path $scripts 'ArchonRun.ps1')
-        $lease = Start-ArchonRun $run $launch
-        Write-ArchonRunStart $run $launch
-        Write-ArchonRunRecord $run 'node_start' @{ step = 'review_a' }
+        . (Join-Path $scripts 'ReviewRun.ps1')
+        $lease = Start-ReviewRun $run $launch
+        Write-ReviewRunStart $run $launch
+        Write-ReviewRunRecord $run 'node_start' @{ step = 'review_a' }
         [IO.File]::AppendAllText($run.Transcript, '{"type":"node_comp')
         $PID
         Start-Sleep -Seconds 30
@@ -149,20 +156,20 @@ try {
     $report = Assert-Event $run $eventLine 'failed'
     Assert-True (!$report.Completed -and $report.Problems -match 'final transcript line was incomplete') 'Interrupted writes were not recovered.'
 
-    $run = Get-ArchonRunPaths ([guid]::NewGuid()) $evidence
-    $lease = Start-ArchonRun $run $launch
+    $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+    $lease = Start-ReviewRun $run $launch
     try {
-        Write-ArchonRunStart $run $launch
-        Write-ArchonRunRecord $run 'node_start' @{ step = 'review_a' }
+        Write-ReviewRunStart $run $launch
+        Write-ReviewRunRecord $run 'node_start' @{ step = 'review_a' }
         [IO.File]::AppendAllText($run.Transcript, '{"type":"node_comp')
-        $repairHandle = Open-ArchonRunTranscript $run -Repair
+        $repairHandle = Open-ReviewRunTranscript $run -Repair
         try {
             $status = & {
                 # Finish the repair when status encounters the busy transcript.
                 function Start-Sleep {
                     param([int]$Milliseconds)
                     $repairHandle.Dispose()
-                    Write-ArchonRunFailure $run $launch 'Fixture interrupted during review.'
+                    Write-ReviewRunFailure $run $launch 'Fixture interrupted during review.'
                 }
                 & $getStatus -RunId $run.RunId -EvidenceRoot $evidence | ConvertFrom-Json
             }
@@ -180,31 +187,27 @@ try {
 
     # Simulate chat wake-ups on the same timeline used for the completion fixture.
     $lastTime = ($timeline | Where-Object Terminal).At
-    $results = foreach ($mode in 'Legacy periodic wait', 'Notification', 'Bounded fallback') {
+    $results = foreach ($mode in 'Notification', 'Bounded fallback') {
         $interval = switch ($mode) {
-            'Legacy periodic wait' { 6 }
             'Notification' { $lastTime }
             'Bounded fallback' { 55 }
         }
         $empty = $total = $previous = 0
         do {
             $until = [math]::Min($previous + $interval, $lastTime)
-            $visible = if ($mode -eq 'Legacy periodic wait') {
-                $timeline | Where-Object { $_.At -gt $previous -and $_.At -le $until }
-            } else { $until -eq $lastTime }
             $total++
-            if (!$visible) { $empty++ }
+            if ($until -lt $lastTime) { $empty++ }
             $previous = $until
         } while ($previous -lt $lastTime)
         [pscustomobject]@{ Mode = $mode; TotalWakeUps = $total; EmptyWakeUps = $empty }
     }
-    Assert-True (($results.TotalWakeUps -join ',') -ceq '100,1,11' -and
-        ($results.EmptyWakeUps -join ',') -ceq '95,0,10') 'Unexpected simulated wake-up counts.'
+    Assert-True (($results.TotalWakeUps -join ',') -ceq '1,11' -and
+        ($results.EmptyWakeUps -join ',') -ceq '0,10') 'Unexpected simulated wake-up counts.'
     $results | Format-Table
 } finally {
     foreach ($job in $jobs) { Remove-Job -Job $job -Force }
     if ($evidence -eq (Join-Path $tempRoot ([IO.Path]::GetFileName($evidence))) -and
-        [IO.Path]::GetFileName($evidence) -like 'archon-wait-test-*' -and [IO.Directory]::Exists($evidence)) {
+        [IO.Path]::GetFileName($evidence) -like 'feature-review-wait-test-*' -and [IO.Directory]::Exists($evidence)) {
         Remove-Item -LiteralPath $evidence -Recurse -Force
     }
 }

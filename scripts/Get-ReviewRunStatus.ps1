@@ -2,13 +2,13 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][guid]$RunId,
-    [string]$EvidenceRoot = (Join-Path $HOME '.archon-review/runs')
+    [string]$EvidenceRoot = (Join-Path $HOME '.feature-review/runs')
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'ArchonRun.ps1')
+. (Join-Path $PSScriptRoot 'ReviewRun.ps1')
 
-$run = Get-ArchonRunPaths $RunId $EvidenceRoot
+$run = Get-ReviewRunPaths $RunId $EvidenceRoot
 $status = [ordered]@{
     RunId = $run.RunId
     State = 'awaiting_launch'
@@ -22,13 +22,13 @@ if ([IO.File]::Exists($run.Launch)) {
     $launch = [IO.File]::ReadAllText($run.Launch) | ConvertFrom-Json
     $status.Workspace = $launch.Workspace
     $status.State = 'running'
-    $event = Get-ArchonTerminalEvent $run
+    $event = Get-ReviewTerminalEvent $run
     if ($event) {
         $status.State = 'terminal'
         $status.Event = $event | ConvertFrom-Json
     }
 
-    $stream = if ([IO.File]::Exists($run.Transcript)) { Open-ArchonRunTranscript $run }
+    $stream = if ([IO.File]::Exists($run.Transcript)) { Open-ReviewRunTranscript $run }
     if ($stream) {
         $reader = [IO.StreamReader]::new($stream)
         try {

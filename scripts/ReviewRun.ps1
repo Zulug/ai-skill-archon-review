@@ -1,6 +1,6 @@
 #Requires -Version 7.3
 
-function Get-ArchonRunPaths([guid]$RunId, [string]$EvidenceRoot) {
+function Get-ReviewRunPaths([guid]$RunId, [string]$EvidenceRoot) {
     if ($RunId -eq [guid]::Empty) { throw 'Use a nonzero GUID for -RunId.' }
     $evidence = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidenceRoot)
     $directory = Join-Path $evidence $RunId.ToString('D')
@@ -15,7 +15,7 @@ function Get-ArchonRunPaths([guid]$RunId, [string]$EvidenceRoot) {
     }
 }
 
-function Write-ArchonAtomicJson([string]$Path, $Value) {
+function Write-ReviewAtomicJson([string]$Path, $Value) {
     $line = ConvertTo-Json -InputObject $Value -Compress -Depth 20
     $temporary = "$Path.$([guid]::NewGuid()).tmp"
     try {
@@ -33,7 +33,7 @@ function Write-ArchonAtomicJson([string]$Path, $Value) {
     }
 }
 
-function Start-ArchonRun($Run, $Launch) {
+function Start-ReviewRun($Run, $Launch) {
     $relative = [IO.Path]::GetRelativePath($Launch.Workspace, $Run.EvidenceRoot)
     if (![IO.Path]::IsPathRooted($relative) -and $relative -ne '..' -and
         !$relative.StartsWith("..$([IO.Path]::DirectorySeparatorChar)", [StringComparison]::Ordinal)) {
@@ -45,7 +45,7 @@ function Start-ArchonRun($Run, $Launch) {
     # Keep the file after releasing the lease so the same ID cannot launch twice.
     $lease = [IO.File]::Open($Run.Lease, 'CreateNew', 'ReadWrite', 'None')
     try {
-        Write-ArchonAtomicJson $Run.Launch $Launch
+        Write-ReviewAtomicJson $Run.Launch $Launch
         $lease
     } catch {
         $lease.Dispose()
@@ -53,8 +53,8 @@ function Start-ArchonRun($Run, $Launch) {
     }
 }
 
-function Write-ArchonRunStart($Run, $Launch, [string]$VcsGuide) {
-    Write-ArchonAtomicJson $Run.Transcript ([ordered]@{
+function Write-ReviewRunStart($Run, $Launch, [string]$VcsGuide) {
+    Write-ReviewAtomicJson $Run.Transcript ([ordered]@{
         type = 'workflow_start'; workflow_id = $Run.RunId; ts = [DateTime]::UtcNow.ToString('o')
         workflow_name = 'feature-review'; runner = 'powershell'; version = 1
         workspace = $Launch.Workspace; mode = $Launch.Mode; feature = $Launch.Feature
@@ -62,7 +62,7 @@ function Write-ArchonRunStart($Run, $Launch, [string]$VcsGuide) {
     })
 }
 
-function Write-ArchonRunRecord($Run, [string]$Type, [System.Collections.IDictionary]$Fields, [switch]$Durable) {
+function Write-ReviewRunRecord($Run, [string]$Type, [System.Collections.IDictionary]$Fields, [switch]$Durable) {
     $entry = [ordered]@{ type = $Type; workflow_id = $Run.RunId; ts = [DateTime]::UtcNow.ToString('o') }
     foreach ($key in $Fields.Keys) { $entry[$key] = $Fields[$key] }
     $line = ConvertTo-Json -InputObject $entry -Compress -Depth 20
@@ -75,7 +75,7 @@ function Write-ArchonRunRecord($Run, [string]$Type, [System.Collections.IDiction
     }
 }
 
-function Open-ArchonRunTranscript($Run, [switch]$Repair) {
+function Open-ReviewRunTranscript($Run, [switch]$Repair) {
     $access = if ($Repair) { 'ReadWrite' } else { 'Read' }
     $share = if ($Repair) { 'None' } else { 'ReadWrite' }
     # Windows sharing violation or Unix EWOULDBLOCK.
@@ -94,9 +94,9 @@ function Open-ArchonRunTranscript($Run, [switch]$Repair) {
     }
 }
 
-function Sync-ArchonRunTranscript($Run) {
+function Sync-ReviewRunTranscript($Run) {
     # Keep complete records and prevent status from reading across the truncation.
-    $stream = Open-ArchonRunTranscript $Run -Repair
+    $stream = Open-ReviewRunTranscript $Run -Repair
     $partial = $false
     try {
         if ($stream.Length) {
@@ -116,16 +116,16 @@ function Sync-ArchonRunTranscript($Run) {
     $partial
 }
 
-function Write-ArchonRunFailure($Run, $Launch, [string]$Message) {
+function Write-ReviewRunFailure($Run, $Launch, [string]$Message) {
     if (![IO.File]::Exists($Run.Transcript)) {
-        Write-ArchonRunStart $Run $Launch
-    } elseif (Sync-ArchonRunTranscript $Run) {
+        Write-ReviewRunStart $Run $Launch
+    } elseif (Sync-ReviewRunTranscript $Run) {
         $Message += ' The final transcript line was incomplete.'
     }
-    Write-ArchonRunRecord $Run 'workflow_failed' @{ message = $Message } -Durable
+    Write-ReviewRunRecord $Run 'workflow_failed' @{ message = $Message } -Durable
 }
 
-function Get-ArchonTerminalEvent($Run) {
+function Get-ReviewTerminalEvent($Run) {
     if ([IO.File]::Exists($Run.Terminal)) { return [IO.File]::ReadAllText($Run.Terminal).TrimEnd() }
     # The launch record is published only after the launcher holds the lease.
     if (![IO.File]::Exists($Run.Launch)) { return }
@@ -138,9 +138,9 @@ function Get-ArchonTerminalEvent($Run) {
     try {
         if ([IO.File]::Exists($Run.Terminal)) { return [IO.File]::ReadAllText($Run.Terminal).TrimEnd() }
         $launch = [IO.File]::ReadAllText($Run.Launch) | ConvertFrom-Json
-        if (![IO.File]::Exists($Run.Transcript)) { Write-ArchonRunStart $Run $launch }
+        if (![IO.File]::Exists($Run.Transcript)) { Write-ReviewRunStart $Run $launch }
 
-        $partial = Sync-ArchonRunTranscript $Run
+        $partial = Sync-ReviewRunTranscript $Run
         $lastLine = Get-Content -LiteralPath $Run.Transcript -Encoding UTF8 -Tail 1
         $last = if ($lastLine) { $lastLine | ConvertFrom-Json }
         $type = 'failed'
@@ -149,7 +149,7 @@ function Get-ArchonTerminalEvent($Run) {
             'workflow_failed' { $message = $last.message }
             'workflow_complete' {
                 try {
-                    $report = & (Join-Path $PSScriptRoot 'Get-ArchonRunReport.ps1') -Transcript $Run.Transcript `
+                    $report = & (Join-Path $PSScriptRoot 'Get-ReviewRunReport.ps1') -Transcript $Run.Transcript `
                         -Workspace $launch.Workspace | ConvertFrom-Json
                     if ($report.Completed -and $last.status -eq 'blocked' -and $report.Implementer.Status -eq 'blocked') {
                         $type = 'implementer_blocked'
@@ -169,7 +169,7 @@ function Get-ArchonTerminalEvent($Run) {
             default {
                 $message = 'The launcher stopped before recording an outcome. Inspect the transcript and the last step logs.'
                 if ($partial) { $message += ' The final transcript line was incomplete.' }
-                Write-ArchonRunRecord $Run 'workflow_failed' @{ message = $message } -Durable
+                Write-ReviewRunRecord $Run 'workflow_failed' @{ message = $message } -Durable
             }
         }
         $event = [ordered]@{
@@ -179,7 +179,7 @@ function Get-ArchonTerminalEvent($Run) {
             Transcript = $Run.Transcript
         }
         if ($message) { $event.Message = $message }
-        Write-ArchonAtomicJson $Run.Terminal $event
+        Write-ReviewAtomicJson $Run.Terminal $event
         [IO.File]::ReadAllText($Run.Terminal).TrimEnd()
     } finally {
         $lease.Dispose()

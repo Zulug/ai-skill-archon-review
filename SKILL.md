@@ -1,11 +1,11 @@
 ---
-name: archon-review
+name: feature-review
 description: Run the PowerShell implementation and Codex–Claude review pipeline in the current Plastic workspace or git repository, or summarize a completed run. Report the response timeline, token and cost breakdown, and findings triaged by the cross-check verdicts. Use for requests to run or report on this specific pipeline.
 ---
 
-# Archon review
+# Feature review
 
-Use [Invoke-ArchonReview.ps1](Invoke-ArchonReview.ps1) to run the pipeline in place. PowerShell calls the provider CLIs directly. It supports Plastic SCM workspaces and git repositories. The pipeline leaves changes uncommitted for the user to commit or check in. A request to run the pipeline or an explicit skill invocation with a feature or finding authorizes a run. For a report on a previous run, use its existing transcript.
+Use [Invoke-FeatureReview.ps1](Invoke-FeatureReview.ps1) to run the pipeline in place. PowerShell calls the provider CLIs directly. It supports Plastic SCM workspaces and git repositories. The pipeline leaves changes uncommitted for the user to commit or check in. A request to run the pipeline or an explicit skill invocation with a feature or finding authorizes a run. For a report on a previous run, use its existing transcript.
 
 ## Run in the current project
 
@@ -14,7 +14,7 @@ Use [Invoke-ArchonReview.ps1](Invoke-ArchonReview.ps1) to run the pipeline in pl
 3. For implementation and review, run the command below with the user's feature or finding. Use `-ReviewPending` only for a request to review existing changes, optionally with a feature brief. Preserve unrelated uncommitted changes. Do not commit, check in, stash, shelve, or switch branches. Launch another implementation pass based on the review results only when the user or a calling skill asks for one, and then use continue mode below.
 
    ```bash
-   pwsh -NoProfile -File '<skill dir>/Invoke-ArchonReview.ps1' \
+   pwsh -NoProfile -File '<skill dir>/Invoke-FeatureReview.ps1' \
      -Workspace '<workspace root>' -Feature '<feature request>'
    ```
 
@@ -29,11 +29,11 @@ Use [Invoke-ArchonReview.ps1](Invoke-ArchonReview.ps1) to run the pipeline in pl
    **Continue mode.** To have the implementer of an earlier run apply corrections, such as the findings it should fix, and then review the result, pass that run's transcript:
 
    ```bash
-   pwsh -NoProfile -File '<skill dir>/Invoke-ArchonReview.ps1' \
+   pwsh -NoProfile -File '<skill dir>/Invoke-FeatureReview.ps1' \
      -Workspace '<workspace root>' -ContinueFrom '<transcript>' -Corrections '<corrections>' -Feature '<feature request>'
    ```
 
-   `-ContinueFrom` takes the transcript of a completed implementation or correction run. `-Feature` is the original request, which the reviewers check the changes against. The continue step resumes the implementer's own session with the provider, model, and effort recorded for the original run. It uses the implementation permission mode. A historical Archon transcript can require the Archon CLI to look up the original implementer's full session ID.
+   `-ContinueFrom` takes the PowerShell transcript of a completed implementation or correction run. `-Feature` is the original request, which the reviewers check the changes against. The continue step resumes the implementer's own session with the provider, model, and effort recorded for the original run. It uses the implementation permission mode.
 4. Wait for a terminal outcome using [the run watcher](#watch-a-run) or keep the existing launcher wait. Save the exact path from the event's `Transcript` or the launcher's `[workflow] Transcript:` line. If the run fails, use that transcript to explain what ran, what stayed uncommitted, and the blocker. Keep one active run per workspace. Reattach to the same run when its outcome is unknown. When the implementer reports `blocked`, the run completes without reviews. Rerun after the user clarifies the request. The two reviewers start independently and inspect the changes using read-only version control commands. Once both finish, the runner resumes each reviewer's own session with the peer's findings. A cross-check fails if the provider returns a different session ID.
 
 ## Watch a run
@@ -42,35 +42,35 @@ Generate a GUID and save it with the evidence root before launch. Pass it as `-R
 
 ```bash
 run_id="$(pwsh -NoProfile -Command '[guid]::NewGuid().ToString("D")')"
-pwsh -NoProfile -File '<skill dir>/Invoke-ArchonReview.ps1' \
+pwsh -NoProfile -File '<skill dir>/Invoke-FeatureReview.ps1' \
   -Workspace '<workspace root>' -Feature '<feature request>' -RunId "$run_id"
 ```
 
 Run the launcher in a separate shell or in a host background task that can outlive the watcher. Keep the launcher's output available for diagnosing startup errors. Put only the watcher command in the host's notification tool. Use the same absolute `-EvidenceRoot` on all commands when you override the default.
 
 ```bash
-pwsh -NoProfile -File '<skill dir>/scripts/Watch-ArchonRun.ps1' -RunId '<run ID>'
-pwsh -NoProfile -File '<skill dir>/scripts/Get-ArchonRunStatus.ps1' -RunId '<run ID>'
+pwsh -NoProfile -File '<skill dir>/scripts/Watch-ReviewRun.ps1' -RunId '<run ID>'
+pwsh -NoProfile -File '<skill dir>/scripts/Get-ReviewRunStatus.ps1' -RunId '<run ID>'
 ```
 
 - The watcher attaches immediately, including while the launcher is starting. It emits one compact JSON line and exits when an outcome is available. `Type` is `findings_ready`, `failed`, or `implementer_blocked`. Each event has `RunId`, `EventId`, and the absolute `Transcript` path. Failures can include a `Message`. Use the report for findings, failure details, or the implementer's questions.
 - Status returns one JSON object with `RunId`, `Workspace`, `Transcript`, `Steps`, and `Event`. `State` is `awaiting_launch`, `running`, or `terminal`. A status check can also recover a terminal event. If the launcher exits and status still says `awaiting_launch`, check the launcher's error output for a failure before the launch record was saved.
 - The launcher records the run in `launch.json` and holds a lease in the evidence directory while it runs. After the lease is released, the watcher or status check verifies the terminal outcome and saves `terminal.json` before delivery. For an interrupted run, it records a failure in the transcript first. A complete marker with missing review or cross-check outputs yields `failed`.
-- Reattach with the same ID and evidence root after a disconnect or timeout. Attach and status never start providers. Concurrent and later watchers can replay the same line. Use `EventId` (the run ID followed by `/terminal`) to deduplicate delivery. Use the report directly for older transcripts.
+- Reattach with the same ID and evidence root after a disconnect or timeout. Attach and status never start providers. Concurrent and later watchers can replay the same line. Use `EventId` (the run ID followed by `/terminal`) to deduplicate delivery. Use the report directly when you have a PowerShell transcript.
 
 In Claude Code, run the watcher command with [Monitor](https://code.claude.com/docs/en/tools-reference#monitor-tool) when available. Monitor forwards command output lines. Its default deadline is 5 minutes and its maximum is 30 minutes, or 10 minutes for a single non-interactive `-p` prompt. Reattach after a deadline notice. Monitor uses Bash permissions and requires Git Bash on Windows. Check the host documentation for version and availability constraints.
 
 In Codex Desktop, use the existing launcher wait or call the watcher with `-TimeoutSeconds 55` and collect its result within the host tool's wait window. Use the largest window the host can reliably return. A bounded watch with no outcome exits silently. Repeat with the same run ID. Query status when you need progress. Detached shells and yielded cells on the probed Desktop host require explicit result collection.
 
-Run `pwsh -NoProfile -File scripts/Test-ArchonRunWait.ps1` from a development checkout for the local, no-provider fixtures. The simulation uses the same 595-second stage timeline for all three modes and counts model wake-ups after launch. The 6-second legacy wait yields 100 total and 95 empty wake-ups. Notification yields 1 total and 0 empty. The 55-second fallback yields 11 total and 10 empty. These are simulated counts and exclude host lifecycle notices and explicit status requests.
+Run `pwsh -NoProfile -File scripts/Test-ReviewRunWait.ps1` from a development checkout for the local fixtures. They exercise reporting and monitoring without calling providers.
 
 ## Run evidence
 
-The runner saves each run in `$HOME/.archon-review/runs/<run-id>/`. Use `-EvidenceRoot` to choose another directory outside the workspace. The `transcript.jsonl` file records the request, workspace, run status, step outputs, full session IDs, timings, and reported usage. Each step's directory contains the prompt, JSON schema, provider stdout as JSONL, and stderr. Failed steps keep their available output, and the transcript records the error. These files contain the prompts and workspace output that the providers saw.
+The runner saves each run in `$HOME/.feature-review/runs/<run-id>/`. Use `-EvidenceRoot` to choose another directory outside the workspace. The `transcript.jsonl` file records the request, workspace, run status, step outputs, full session IDs, timings, and reported usage. Each step's directory contains the prompt, JSON schema, provider stdout as JSONL, and stderr. Failed steps keep their available output, and the transcript records the error. These files contain the prompts and workspace output that the providers saw.
 
 ## Return a concise protocol
 
-Run [Get-ArchonRunReport.ps1](scripts/Get-ArchonRunReport.ps1) with `-Transcript` set to that exact JSONL path and `-Workspace` set to the run's workspace root. The report command also reads historical Archon transcripts and artifacts. It keeps the JSON contract used by implement-ticket. Report every entry in `Problems` before the findings.
+Run [Get-ReviewRunReport.ps1](scripts/Get-ReviewRunReport.ps1) with `-Transcript` set to that exact PowerShell JSONL transcript and `-Workspace` set to the run's workspace root. Report every entry in `Problems` before the findings.
 
 - **Implementer.** When the run implemented changes or continued an implementation (`Implementer.Step` is `implement` or `continue`), start with `Implementer.Status`. If it is `blocked`, the implementer found the request or corrections too unclear to implement and the reviews were skipped: give its `Summary`, any files it says it changed, and its `Questions` for the user to answer by rerunning with a clearer feature description or corrections, then stop the protocol there. Otherwise give its `Summary` briefly, then its `Assumptions` and `Questions` as points for the user's own code review.
 

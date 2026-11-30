@@ -14,26 +14,26 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Continue')][string]$Corrections,
     # Git only: also review commits since the branch split from this revision, such as main.
     [string]$Base,
-    [string]$EvidenceRoot = (Join-Path $HOME '.archon-review/runs'),
+    [string]$EvidenceRoot = (Join-Path $HOME '.feature-review/runs'),
     [guid]$RunId = [guid]::NewGuid()
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'scripts/ArchonRun.ps1')
+. (Join-Path $PSScriptRoot 'scripts/ReviewRun.ps1')
 
 $mode = switch ($PSCmdlet.ParameterSetName) { 'Review' { 'review' } 'Continue' { 'continue' } default { 'implement' } }
 $workspacePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Workspace)
-$run = Get-ArchonRunPaths $RunId $EvidenceRoot
+$run = Get-ReviewRunPaths $RunId $EvidenceRoot
 $launch = @{ Workspace = $workspacePath; Mode = $mode; Feature = $Feature; ContinueFrom = $ContinueFrom }
 
-# Windows PowerShell turns native stderr into errors under 'Stop', so probe git leniently.
+# Missing revisions and failed repository probes are handled by the caller.
 function Invoke-Git([string[]]$Arguments) {
     $ErrorActionPreference = 'Continue'
     $output = & git -C $root @Arguments 2>$null
     if ($LASTEXITCODE -eq 0) { ($output | Select-Object -First 1) }
 }
 
-$lease = Start-ArchonRun $run $launch
+$lease = Start-ReviewRun $run $launch
 try {
     Write-Host "[workflow] Transcript: $($run.Transcript)"
     $root = (Get-Item -LiteralPath $workspacePath).FullName
@@ -72,7 +72,7 @@ try {
     $sourceImplementer = $null
     if ($mode -eq 'continue') {
         if ([string]::IsNullOrWhiteSpace($Corrections)) { throw 'Supply the corrections for the implementer.' }
-        $source = & (Join-Path $PSScriptRoot 'scripts\Get-ArchonRunReport.ps1') -Transcript $ContinueFrom -Workspace $root |
+        $source = & (Join-Path $PSScriptRoot 'scripts\Get-ReviewRunReport.ps1') -Transcript $ContinueFrom -Workspace $root |
             ConvertFrom-Json
         $sourceImplementer = $source.Implementer
         if (-not $source.Completed) { throw "The earlier run has not completed. RunId=$($source.RunId)" }
@@ -82,11 +82,11 @@ try {
         }
     }
 
-    & (Join-Path $PSScriptRoot 'scripts/Invoke-FeatureReview.ps1') -Workspace $root -Mode $mode `
+    & (Join-Path $PSScriptRoot 'scripts/Invoke-ReviewPipeline.ps1') -Workspace $root -Mode $mode `
         -Feature $Feature -VcsGuide $vcsGuide -Corrections $Corrections -SourceImplementer $sourceImplementer `
         -ContinueFrom $ContinueFrom -EvidenceRoot $EvidenceRoot -Run $run
 } catch {
-    Write-ArchonRunFailure $run $launch $_.Exception.Message
+    Write-ReviewRunFailure $run $launch $_.Exception.Message
     throw
 } finally {
     $lease.Dispose()
