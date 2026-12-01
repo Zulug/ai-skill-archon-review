@@ -10,6 +10,10 @@ This repository contains the feature-review skill that implements or reviews cha
 - [scripts/](scripts/) contains the provider helpers and run reporting and monitoring commands.
 - [docs/](docs/) contains design notes.
 
+## README
+
+[README.md](README.md) holds the requirements and the flow. Reflect every change to this repository there. Agents can decide the details marked [ID] (implementation detail) and [D] (debug). The requirements and the rest of the flow change only at the user's request or by the user's decision.
+
 ## Dogfooding
 
 Use the existing development checkout under `C:\Develop`, beside `C:\Develop\implement-ticket`. Keep both folder names. implement-ticket's `scripts/Get-RoundFindings.ps1` resolves the report relative to its own script folder.
