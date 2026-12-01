@@ -47,9 +47,9 @@ Use these checks for the files you change.
 - Run `pwsh -NoProfile -File scripts/Test-ReviewRunWait.ps1` for the local monitoring, launch, notification, and report fixtures. It uses a fake provider and calls no paid service.
 - If useful, run `scripts/Get-ReviewRunReport.ps1` read-only with an existing PowerShell `-Transcript` and the original `-Workspace`. New runs save transcripts under `$HOME/.feature-review/runs`.
 
-List any applicable checks in your response for the user to run.
+Report any checks that still need to run.
 
-As an exception to the paid-check rule, a session coordinating a user-authorized pipeline run against this workspace uses the installed launcher, never the dev clone's launcher or runners, for every round. This includes the review-only round after `/simplify`, even when the coordinating session edited files itself. The user can authorize the run through a skill invocation or a request in an existing session.
+Use the installed launcher for every round of a user-authorized pipeline run against this workspace. This includes the review-only round after `/simplify`, even when the coordinating session edited files itself. The user can authorize the run through a skill invocation or a request in an existing session.
 
 Preserve unrelated edits. Never commit, push, stash, create or switch branches, or change the base revision.
 
