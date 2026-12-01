@@ -1,13 +1,21 @@
 #Requires -Version 7.3
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = 'Transcript')]
 param(
-    [Parameter(Mandatory)][string]$Transcript,
+    [Parameter(Mandatory, ParameterSetName = 'Transcript')][string]$Transcript,
+    [Parameter(Mandatory, ParameterSetName = 'Run')][guid]$RunId,
+    [Parameter(ParameterSetName = 'Run')][string]$EvidenceRoot = (Join-Path $HOME '.feature-review/runs'),
     # Use the workspace the run started in.
-    [string]$Workspace = (Get-Location).Path
+    [string]$Workspace = (Get-Location).Path,
+    # Debug mode: add steps, timings, token usage, costs, and the command to ask the implementer.
+    [switch]$Traces
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ReviewSession.ps1')
+if ($PSCmdlet.ParameterSetName -eq 'Run') {
+    . (Join-Path $PSScriptRoot 'ReviewRun.ps1')
+    $Transcript = (Get-ReviewRunPaths $RunId $EvidenceRoot).Transcript
+}
 $log = Get-Item -LiteralPath $Transcript
 $lines = @(Get-Content -LiteralPath $log.FullName -Encoding UTF8)
 $start = $null
@@ -75,6 +83,23 @@ foreach ($node in $completedNodes) {
     if ($node.output) { $outputs[$node.step] = $node.output }
 }
 
+# A finding's priority is the median of its votes: the finder's proposed priority and the peer's
+# verdict. Disputes and requests for evidence rank below P3. With two votes, the lower one wins.
+$voteRank = @{ P0 = 0; P1 = 1; P2 = 2; P3 = 3; dispute = 4; needs_evidence = 4 }
+function Get-FindingVotes($Finding, $Assessment) {
+    $vote = switch -CaseSensitive ($Assessment.verdict) {
+        # A confirmation marked unassigned votes the finder's priority.
+        'confirmed' { if ($Assessment.priority -cin @('P0', 'P1', 'P2', 'P3')) { $Assessment.priority } else { $Finding.priority } }
+        'disputed' { 'dispute' }
+        'needs_evidence' { 'needs_evidence' }
+    }
+    @($Finding.priority, $vote | Where-Object { $_ })
+}
+function Get-FindingPriority([string[]]$Votes) {
+    if ($Votes.Count -lt 2) { return 'unknown' }
+    $Votes | Sort-Object { $voteRank[$_] } | Select-Object -Last 1
+}
+
 # Every finding carries the peer's verdict, so disputed and unassessed findings stay visible.
 # A lost cross-check output is not a peer decision, so it gets its own verdict.
 $findings = @(foreach ($origin in @('a', 'b')) {
@@ -85,6 +110,7 @@ $findings = @(foreach ($origin in @('a', 'b')) {
         $assessments = @($check.assessments | Where-Object { $_.peer_id -ceq $finding.id })
         $assessment = if ($assessments.Count -eq 1) { $assessments[0] }
         $verdict = if ($assessment) { $assessment.verdict } elseif ($check) { 'not_assessed' } else { 'cross_check_unavailable' }
+        $votes = @(Get-FindingVotes $finding $assessment)
         [pscustomobject]@{
             Origin = "review_$origin"
             AssessedBy = "cross_check_$peer"
@@ -97,6 +123,8 @@ $findings = @(foreach ($origin in @('a', 'b')) {
             Verdict = $verdict
             PeerPriority = $(if ($assessment) { $assessment.priority })
             PeerRationale = $(if ($assessment) { $assessment.rationale })
+            Votes = $votes
+            Priority = Get-FindingPriority $votes
         }
     }
 })
@@ -266,18 +294,28 @@ if ($done -and $missingOutputs.Count) {
     $problems.Insert(0, "The run completed, but these outputs are missing: $($missingOutputs -join ', '). Their verdicts are unknown.")
 }
 
-[pscustomobject]@{
+if (!$Traces -and $implementer) {
+    foreach ($field in 'SessionUsage', 'ResumeCommand', 'ResumeShell', 'Note') { $implementer.PSObject.Properties.Remove($field) }
+}
+$traceFields = if ($Traces) {
+    [ordered]@{
+        WallSeconds = $(if ($done) { [math]::Round((([datetimeoffset]$done.ts) - ([datetimeoffset]$start.ts)).TotalSeconds, 3) })
+        Tokens = $tokenTotals
+        RecordedUsd = $recordedUsd
+        MissingCostSteps = @($steps | Where-Object { $null -eq $_.RecordedUsd } | ForEach-Object Step)
+        MissingTokenSteps = $missingTokenSteps
+        Steps = $steps
+    }
+} else { [ordered]@{} }
+
+$result = [ordered]@{
     RunId = $start.workflow_id
     Completed = [bool]$done
-    WallSeconds = $(if ($done) { [math]::Round((([datetimeoffset]$done.ts) - ([datetimeoffset]$start.ts)).TotalSeconds, 3) })
-    Tokens = $tokenTotals
-    RecordedUsd = $recordedUsd
-    MissingCostSteps = @($steps | Where-Object { $null -eq $_.RecordedUsd } | ForEach-Object Step)
-    MissingTokenSteps = $missingTokenSteps
     MissingReviewOutputs = $missingOutputs
     Problems = @($problems)
-    Steps = $steps
     Findings = $findings
     Implementer = $implementer
     Transcript = $log.FullName
-} | ConvertTo-Json -Depth 10
+}
+foreach ($field in $traceFields.Keys) { $result[$field] = $traceFields[$field] }
+[pscustomobject]$result | ConvertTo-Json -Depth 10

@@ -16,9 +16,9 @@ This repository contains the feature-review skill that implements or reviews cha
 
 ## Dogfooding
 
-Use the existing development checkout under `C:\Develop`, beside `C:\Develop\implement-ticket`. Keep both folder names. implement-ticket's `scripts/Get-RoundFindings.ps1` resolves the report relative to its own script folder.
+Runs and tests use the copy installed in the host's skill folder and find it by the skill's name. A test runner installs the copy under test there before it starts the agent. Nothing resolves a development checkout by its location.
 
-Dogfooding runs use the existing installed checkouts under `C:\Users\User\.agents\skills`. Claude Code accesses them through the links in `C:\Users\User\.claude\skills`. Treat the installed copies as read-only. The user commits and pushes from the dev clones, then updates the installed copies with `git pull`.
+Use the existing development checkout under `C:\Develop`. Dogfooding runs use the existing installed checkouts under `C:\Users\User\.agents\skills`. Claude Code accesses them through the links in `C:\Users\User\.claude\skills`. Treat the installed copies as read-only. The user commits and pushes from the dev clones, then updates the installed copies with `git pull`.
 
 A run uses the installed copy's prompts, `models.yaml`, and scripts, even when the target workspace is the development checkout.
 
@@ -26,15 +26,9 @@ A run uses the installed copy's prompts, `models.yaml`, and scripts, even when t
 
 The launcher and scripts require PowerShell 7.3 or later.
 
-## Report contract with implement-ticket
+## Result contract
 
-implement-ticket's `scripts/Get-RoundFindings.ps1` consumes JSON from [scripts/Get-ReviewRunReport.ps1](scripts/Get-ReviewRunReport.ps1). It reads `RunId`, `Completed`, `Transcript`, `Problems`, `MissingReviewOutputs`, `Implementer`, and `Findings`. The whole `Implementer` object is part of the contract and passes through unchanged. The round loop uses `Status` and `Questions`. The handover uses `Summary`, `Assumptions`, and `Questions`.
-
-For each finding in the current two-reviewer report, the consumer reads `Origin`, `AssessedBy`, `Id`, `Location`, `Evidence`, `Impact`, `ProposedFix`, `ProposedPriority`, `Verdict`, `PeerPriority`, and `PeerRationale`. The consumer also accepts findings with a precomputed `Priority`. For that shape it reads `Key`, `Location`, `Evidence`, `Impact`, `ProposedFix`, `Priority`, `Votes`, and `Assessments`.
-
-The fix rule is defined under "Priority of a finding" in [docs/multi-reviewer-design.md](docs/multi-reviewer-design.md): implement-ticket fixes a finding when the median of its votes is P0–P2.
-
-Changes to the report contract or fix rule need a matching change in implement-ticket. Agents in a pipeline run edit only this workspace. If your change affects the report contract or fix rule, name the matching implement-ticket change in your summary or questions. The user makes it in a separate run in the implement-ticket repository.
+Callers use only the skill and the result that [SKILL.md](SKILL.md) defines. This skill knows nothing about its callers. Scripts, run files, and the report shape behind the skill can change freely. Change the result only by the user's decision, and update the README with it.
 
 ## Prompt cache
 
@@ -50,7 +44,7 @@ Use these checks for the files you change.
 
 - Parse every changed `.ps1` with `[System.Management.Automation.Language.Parser]::ParseFile` and check the parse errors.
 - Parse-check every changed YAML file.
-- Run `pwsh -NoProfile -File scripts/Test-ReviewRunWait.ps1` for the local monitoring and report fixtures.
+- Run `pwsh -NoProfile -File scripts/Test-ReviewRunWait.ps1` for the local monitoring, launch, notification, and report fixtures. It uses a fake provider and calls no paid service.
 - If useful, run `scripts/Get-ReviewRunReport.ps1` read-only with an existing PowerShell `-Transcript` and the original `-Workspace`. New runs save transcripts under `$HOME/.feature-review/runs`.
 
 List any applicable checks in your response for the user to run.

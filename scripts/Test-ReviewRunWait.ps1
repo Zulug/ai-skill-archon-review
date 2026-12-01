@@ -16,13 +16,13 @@ function Assert-True([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
 }
 
-function Assert-Event($Run, $Lines, [string]$Type) {
+function Assert-Event($Run, $Lines, [string]$Type, [string]$Root = $workspace) {
     Assert-True (@($Lines).Count -eq 1 -and $Lines -is [string] -and $Lines -notmatch '[\r\n]') 'Expected a single JSON line.'
     $event = $Lines | ConvertFrom-Json
     Assert-True ($event.RunId -ceq $Run.RunId -and $event.EventId -ceq "$($Run.RunId)/terminal" -and
         $event.Type -ceq $Type -and $event.Transcript -ceq $Run.Transcript) "Unexpected event: $Lines"
     Assert-True ((Get-Content -LiteralPath $Run.Terminal -Raw).TrimEnd() -ceq $Lines) 'The event must be persisted before delivery.'
-    & $getReport -Transcript $event.Transcript -Workspace $workspace | ConvertFrom-Json
+    & $getReport -Transcript $event.Transcript -Workspace $Root | ConvertFrom-Json
 }
 
 $launch = @{ Workspace = $workspace; Mode = 'implement'; Feature = "Fixture`nrequest" }
@@ -87,7 +87,11 @@ try {
     $report = Assert-Event $run $eventLine 'findings_ready'
     Assert-True ($report.Completed -and !$report.MissingReviewOutputs.Count -and $report.Findings.Count -eq 1 -and
         $report.Findings[0].ProposedPriority -ceq 'P2' -and $report.Findings[0].PeerPriority -ceq 'P1' -and
-        $report.Findings[0].Verdict -ceq 'confirmed') 'The completion report lost the cross-checked finding.'
+        $report.Findings[0].Verdict -ceq 'confirmed' -and $report.Findings[0].Priority -ceq 'P2' -and
+        ($report.Findings[0].Votes -join ',') -ceq 'P2,P1') 'The completion report lost the cross-checked finding.'
+    Assert-True (!$report.PSObject.Properties['Steps'] -and !$report.Implementer.PSObject.Properties['ResumeCommand']) 'Release reports must omit traces.'
+    $traced = & $getReport -Transcript $run.Transcript -Workspace $workspace -Traces | ConvertFrom-Json
+    Assert-True ($traced.PSObject.Properties['Steps'] -and $traced.Implementer.PSObject.Properties['ResumeCommand']) 'Debug reports must include traces.'
     Assert-True ((Receive-Job $jobs[1] -Wait) -ceq $eventLine) 'Concurrent watchers delivered different events.'
     Assert-True ((& $watch @attach -TimeoutSeconds 1) -ceq $eventLine) 'A bounded reconnect did not replay the same event.'
     $status = & $getStatus @attach | ConvertFrom-Json
@@ -185,25 +189,49 @@ try {
     $report = Assert-Event $run $eventLine 'failed'
     Assert-True (!$report.Completed -and $report.Problems -match 'Fixture interrupted during review') 'Status changed the recovered outcome.'
 
-    # Simulate chat wake-ups on the same timeline used for the completion fixture.
-    $lastTime = ($timeline | Where-Object Terminal).At
-    $results = foreach ($mode in 'Notification', 'Bounded fallback') {
-        $interval = switch ($mode) {
-            'Notification' { $lastTime }
-            'Bounded fallback' { 55 }
-        }
-        $empty = $total = $previous = 0
-        do {
-            $until = [math]::Min($previous + $interval, $lastTime)
-            $total++
-            if ($until -lt $lastTime) { $empty++ }
-            $previous = $until
-        } while ($previous -lt $lastTime)
-        [pscustomobject]@{ Mode = $mode; TotalWakeUps = $total; EmptyWakeUps = $empty }
+    # A detached launch returns once the run starts and resumes the notified session with its terminal event.
+    # The workspace is not a repository, so the launcher fails before any provider runs.
+    $plain = Join-Path $evidence 'plain-workspace'
+    [void][IO.Directory]::CreateDirectory($plain)
+    $fakeLog = Join-Path $evidence 'fake-provider.log'
+    # The fake provider records its arguments and the prompt it receives on stdin.
+    $fakeCommand = if ($IsWindows) {
+        $cmd = Join-Path $evidence 'fake-codex.cmd'
+        Set-Content -LiteralPath $cmd -Value "@echo ARGS %*>>`"$fakeLog`"`r`n@findstr `"^`">>`"$fakeLog`""
+        $cmd
+    } else {
+        $sh = Join-Path $evidence 'fake-codex'
+        Set-Content -LiteralPath $sh -Value "#!/bin/sh`necho `"ARGS `$*`" >> '$fakeLog'`ncat >> '$fakeLog'"
+        & chmod +x $sh
+        $sh
     }
-    Assert-True (($results.TotalWakeUps -join ',') -ceq '1,11' -and
-        ($results.EmptyWakeUps -join ',') -ceq '0,10') 'Unexpected simulated wake-up counts.'
-    $results | Format-Table
+    $launcher = Join-Path $PSScriptRoot '../Invoke-FeatureReview.ps1'
+    $session = [guid]::NewGuid().ToString()
+    $previousCodex = $env:CODEX_BIN_PATH
+    $env:CODEX_BIN_PATH = $fakeCommand
+    try {
+        $started = & $launcher -Workspace $plain -Feature "Fixture 'quoted'`nrequest" -EvidenceRoot $evidence -Detach `
+            -NotifySession $session -NotifyProvider codex | ConvertFrom-Json
+    } finally {
+        $env:CODEX_BIN_PATH = $previousCodex
+    }
+    Assert-True ($started.State -cin @('running', 'terminal')) "Unexpected detached start: $started"
+    $run = Get-ReviewRunPaths $started.RunId $evidence
+    $eventLine = & $watch -RunId $run.RunId -EvidenceRoot $evidence -TimeoutSeconds 30
+    $report = Assert-Event $run $eventLine 'failed' $plain
+    Assert-True (@($report.Problems -match 'Plastic workspace or a git repository').Count -gt 0) 'The detached failure is missing.'
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (!(Test-Path -LiteralPath $fakeLog) -and $clock.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 100 }
+    $delivered = if (Test-Path -LiteralPath $fakeLog) { Get-Content -LiteralPath $fakeLog -Raw }
+        else { Get-Content -LiteralPath "$($run.Directory).notify.log" -Raw -ErrorAction SilentlyContinue }
+    Assert-True ($delivered -match "ARGS exec --skip-git-repo-check resume $session -" -and
+        $delivered.Contains("$($run.RunId)/terminal")) "The terminal event did not resume the session: $delivered"
+    $replay = & $launcher -Workspace $plain -Feature 'Fixture' -EvidenceRoot $evidence -RunId $run.RunId -Detach | ConvertFrom-Json
+    Assert-True ($replay.State -ceq 'terminal' -and $replay.Event.EventId -ceq "$($run.RunId)/terminal") 'A detached attach did not replay the event.'
+    $earlyError = try {
+        & $launcher -Workspace $plain -Feature 'Fixture' -EvidenceRoot (Join-Path $plain 'runs') -Detach
+    } catch { $_.Exception.Message }
+    Assert-True ($earlyError -match 'exited before run .* started') 'A launcher that failed before the run started was not reported.'
 } finally {
     foreach ($job in $jobs) { Remove-Job -Job $job -Force }
     if ($evidence -eq (Join-Path $tempRoot ([IO.Path]::GetFileName($evidence))) -and

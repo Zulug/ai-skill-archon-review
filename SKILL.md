@@ -1,93 +1,99 @@
 ---
 name: feature-review
-description: Run the PowerShell implementation and Codex–Claude review pipeline in the current Plastic workspace or git repository, or summarize a completed run. Report the response timeline, token and cost breakdown, and findings triaged by the cross-check verdicts. Use for requests to run or report on this specific pipeline.
+description: Run the PowerShell implementation and two-reviewer review pipeline in the current Plastic workspace or git repository, continue an earlier run with corrections, or summarize a completed run. Returns findings triaged by the reviewers' cross-check votes, with duplicates merged. Debug mode adds the response timeline and the token and cost breakdown. Use for requests to run or report on this specific pipeline.
 ---
 
 # Feature review
 
-Use [Invoke-FeatureReview.ps1](Invoke-FeatureReview.ps1) to run the pipeline in place. PowerShell calls the provider CLIs directly. It supports Plastic SCM workspaces and git repositories. The pipeline leaves changes uncommitted for the user to commit or check in. A request to run the pipeline or an explicit skill invocation with a feature or finding authorizes a run. For a report on a previous run, use its existing transcript.
+[Invoke-FeatureReview.ps1](Invoke-FeatureReview.ps1) runs the pipeline in place. An implementer makes the change. Two reviewers review it independently and then cross-check each other's findings. PowerShell calls the provider CLIs directly, and [models.yaml](models.yaml) decides which provider and model run each step. The pipeline supports Plastic SCM workspaces and git repositories and leaves changes uncommitted. A request to run the pipeline, or an explicit skill invocation with a feature or finding, authorizes a run. For a report on a previous run, use its run ID.
 
-## Run in the current project
+## Modes
 
-1. Resolve the actual workspace from the user's explicit path or the attached/current project. Find its root: the Plastic workspace root containing `.plastic`, or the git repository's top level. If the chat is projectless and there is no clear target, ask for the workspace path. Never reuse a past project's path merely because it appears in chat history.
+Release is the default. It returns the result and skips traces. Debug runs exactly the same steps and adds traces: pass `-Traces` to the report, and add the timeline, budget, and the command to ask the implementer to the protocol. Use debug only when the user or the caller asks for it.
+
+## Input
+
+- The workspace and one request:
+  - **Implement:** the feature or brief.
+  - **Continue:** the earlier run ID, the corrections for its implementer, and the original feature or brief. Optionally, the open findings from earlier runs to re-check.
+  - **Review only:** optionally, a feature brief.
+- Optionally, a run ID. A caller that may need to reattach later chooses it.
+
+## 1. Start or attach
+
+1. Resolve the actual workspace from the user's explicit path or the attached/current project. Find its root: the Plastic workspace root containing `.plastic`, or the git repository's top level. If there is no clear target, ask for the workspace path. Never reuse a past project's path merely because it appears in chat history.
 2. The agents run in the workspace root and load its instructions natively: Codex reads `AGENTS.md`, and Claude reads `CLAUDE.md` or `.claude/CLAUDE.md`. Report it if the workspace lacks the instruction file one of them needs.
-3. For implementation and review, run the command below with the user's feature or finding. Use `-ReviewPending` only for a request to review existing changes, optionally with a feature brief. Preserve unrelated uncommitted changes. Do not commit, check in, stash, shelve, or switch branches. Launch another implementation pass based on the review results only when the user or a calling skill asks for one, and then use continue mode below.
+3. Start the run. Use a new GUID as the run ID unless the caller gave one.
 
    ```bash
    pwsh -NoProfile -File '<skill dir>/Invoke-FeatureReview.ps1' \
-     -Workspace '<workspace root>' -Feature '<feature request>'
+     -Workspace '<workspace root>' -Feature '<feature>' -RunId '<run ID>' -Detach
    ```
 
-   `<skill dir>` is this skill's base directory. The scripts need PowerShell 7.3 or later (`pwsh`) and run on Windows, macOS, and Linux. The examples use a POSIX shell. Use single quotes around values and keep multiline values inside them. Before the first agent runs, the runner checks that the provider CLIs for this mode are available. Install the required CLI or set `CODEX_BIN_PATH` or `CLAUDE_BIN_PATH` to its executable. Keep [models.yaml](models.yaml) in JSON syntax so PowerShell can read it directly.
+   - **Continue:** add `-ContinueFrom '<earlier run ID>' -Corrections '<corrections>'`. `-Feature` stays the original request, which the reviewers check the changes against. The implementer's own session applies the corrections.
+   - **Review only:** use `-ReviewPending` and an optional `-Feature`. In a git repository, add `-Base <revision>` when the user asks to include the branch's commits since that revision.
+   - `<skill dir>` is this skill's base directory. The scripts need PowerShell 7.3 or later (`pwsh`). Use single quotes around values and keep multiline values inside them. Install the provider CLIs or set `CODEX_BIN_PATH` or `CLAUDE_BIN_PATH`.
 
-   The runner detects the version control system. Plastic takes precedence when a workspace also contains a `.git` folder. Reviewers review the uncommitted changes. Either reviewer can use Codex or Claude. In a git repository, use `-Base <revision>` when the user asks to include the branch's commits since that revision.
+   The command returns once the run has started. It prints one JSON line with `RunId`, `State` (`running` or `terminal`), and `Event`. With a run ID that already started, it attaches to that run and starts nothing. If the launcher fails before the run starts, the command fails with the launcher's log. Report that error; there is no run to wait for.
 
-   In Git and Plastic, each Codex reviewer reads and applies Codex's bundled `review-agent` skill directly. The runner keeps automatic skill instructions disabled. The workspace's version control guide defines the changes to review, and the runner's finding rules, priority scale, and JSON schema apply. Claude uses the runner's plain review prompt.
+4. Wait for the terminal event. Never poll.
+   - **Claude Code:** run `pwsh -NoProfile -File '<skill dir>/scripts/Watch-ReviewRun.ps1' -RunId '<run ID>'` with the Monitor tool, then end the turn. Monitor delivers one JSON line. After a Monitor deadline notice, arm it again with the same run ID.
+   - **Codex, or any host without a notification tool:** add `-NotifySession "$CODEX_THREAD_ID" -NotifyProvider codex` (`$env:CODEX_THREAD_ID` in PowerShell) to the start command, then end the turn. When the run ends, the launcher resumes this session with the terminal event. A Claude CLI session uses `-NotifyProvider claude` with its session ID.
 
-   Implementers and reviewers look for project instructions at the workspace root and along the paths of files in scope. They narrow code searches to relevant folders. Implementers keep edits within the request. Reviewers cover the full change and require concrete evidence for each finding, including guideline violations and stray edits.
+   If `State` was already `terminal`, continue at once. The event has `RunId`, `EventId`, `Type` (`findings_ready`, `failed`, or `implementer_blocked`), the transcript path, and sometimes `Message`. Keep one active run per workspace. When the outcome is unknown, run the start command again with the same run ID and notification settings to attach.
 
-   **Continue mode.** To have the implementer of an earlier run apply corrections, such as the findings it should fix, and then review the result, pass that run's transcript:
+## 2. On the event
+
+1. Read the report:
 
    ```bash
-   pwsh -NoProfile -File '<skill dir>/Invoke-FeatureReview.ps1' \
-     -Workspace '<workspace root>' -ContinueFrom '<transcript>' -Corrections '<corrections>' -Feature '<feature request>'
+   pwsh -NoProfile -File '<skill dir>/scripts/Get-ReviewRunReport.ps1' -RunId '<run ID>' -Workspace '<workspace root>'
    ```
 
-   `-ContinueFrom` takes the PowerShell transcript of a completed implementation or correction run. `-Feature` is the original request, which the reviewers check the changes against. The continue step resumes the implementer's own session with the provider, model, and effort recorded for the original run. It uses the implementation permission mode.
-4. Wait for a terminal outcome using [the run watcher](#watch-a-run) or keep the existing launcher wait. Save the exact path from the event's `Transcript` or the launcher's `[workflow] Transcript:` line. If the run fails, use that transcript to explain what ran, what stayed uncommitted, and the blocker. Keep one active run per workspace. Reattach to the same run when its outcome is unknown. When the implementer reports `blocked`, the run completes without reviews. Rerun after the user clarifies the request. The two reviewers start independently and inspect the changes using read-only version control commands. Once both finish, the runner resumes each reviewer's own session with the peer's findings. A cross-check fails if the provider returns a different session ID.
+2. **Failed:** return the event's `Message` and the report's `Problems`. Stop.
+3. **Implementer blocked:** the request or corrections were too unclear to implement, and the reviews were skipped. Return its `Summary` and `Questions`. Stop.
+4. **Findings ready:** triage the findings.
+   - Each finding has `Votes` (the finder's proposed priority and the peer's verdict) and `Priority`, their median. `dispute` and `needs_evidence` rank below P3. `unknown` means the peer did not assess it: `Verdict` is `not_assessed` when the cross-check skipped it, or `cross_check_unavailable` when its output is lost. Report a lost output as lost evidence, not as a peer decision.
+   - Merge genuine duplicates across reviewers into one finding. Keep every source ID and vote, and use the highest priority among them.
+   - Re-check each open finding from earlier runs against the current code. Mark it `resolved`, or `open` with its current location.
 
-## Watch a run
+## Result
 
-Generate a GUID and save it with the evidence root before launch. Pass it as `-RunId` with any launcher mode. The launcher rejects a second launch with the same ID in that evidence root. The existing command also works without `-RunId` and generates its own ID.
+When another agent or skill asked for the result, return one JSON object:
 
-```bash
-run_id="$(pwsh -NoProfile -Command '[guid]::NewGuid().ToString("D")')"
-pwsh -NoProfile -File '<skill dir>/Invoke-FeatureReview.ps1' \
-  -Workspace '<workspace root>' -Feature '<feature request>' -RunId "$run_id"
+```json
+{
+  "RunId": "<run ID>",
+  "Status": "findings_ready | implementer_blocked | failed",
+  "Message": "<failure cause, or null>",
+  "Problems": [],
+  "Implementer": { "Status": "", "Summary": "", "Assumptions": [], "Questions": [] },
+  "Findings": [
+    { "Ids": ["a/F1"], "Location": "", "Evidence": "", "Impact": "", "ProposedFix": "", "Priority": "P0-P3 | dispute | needs_evidence | unknown", "Votes": [], "Rationale": "" }
+  ],
+  "EarlierFindings": [ { "Id": "", "Status": "open | resolved", "Location": "" } ]
+}
 ```
 
-Run the launcher in a separate shell or in a host background task that can outlive the watcher. Keep the launcher's output available for diagnosing startup errors. Put only the watcher command in the host's notification tool. Use the same absolute `-EvidenceRoot` on all commands when you override the default.
+`Ids` prefix each reviewer's finding ID with its reviewer, `a` or `b`. `Rationale` is the peer's reasoning.
 
-```bash
-pwsh -NoProfile -File '<skill dir>/scripts/Watch-ReviewRun.ps1' -RunId '<run ID>'
-pwsh -NoProfile -File '<skill dir>/scripts/Get-ReviewRunStatus.ps1' -RunId '<run ID>'
-```
+When a user ran the skill, give a concise protocol instead:
 
-- The watcher attaches immediately, including while the launcher is starting. It emits one compact JSON line and exits when an outcome is available. `Type` is `findings_ready`, `failed`, or `implementer_blocked`. Each event has `RunId`, `EventId`, and the absolute `Transcript` path. Failures can include a `Message`. Use the report for findings, failure details, or the implementer's questions.
-- Status returns one JSON object with `RunId`, `Workspace`, `Transcript`, `Steps`, and `Event`. `State` is `awaiting_launch`, `running`, or `terminal`. A status check can also recover a terminal event. If the launcher exits and status still says `awaiting_launch`, check the launcher's error output for a failure before the launch record was saved.
-- The launcher records the run in `launch.json` and holds a lease in the evidence directory while it runs. After the lease is released, the watcher or status check verifies the terminal outcome and saves `terminal.json` before delivery. For an interrupted run, it records a failure in the transcript first. A complete marker with missing review or cross-check outputs yields `failed`.
-- Reattach with the same ID and evidence root after a disconnect or timeout. Attach and status never start providers. Concurrent and later watchers can replay the same line. Use `EventId` (the run ID followed by `/terminal`) to deduplicate delivery. Use the report directly when you have a PowerShell transcript.
-
-In Claude Code, run the watcher command with [Monitor](https://code.claude.com/docs/en/tools-reference#monitor-tool) when available. Monitor forwards command output lines. Its default deadline is 5 minutes and its maximum is 30 minutes, or 10 minutes for a single non-interactive `-p` prompt. Reattach after a deadline notice. Monitor uses Bash permissions and requires Git Bash on Windows. Check the host documentation for version and availability constraints.
-
-In Codex Desktop, use the existing launcher wait or call the watcher with `-TimeoutSeconds 55` and collect its result within the host tool's wait window. Use the largest window the host can reliably return. A bounded watch with no outcome exits silently. Repeat with the same run ID. Query status when you need progress. Detached shells and yielded cells on the probed Desktop host require explicit result collection.
-
-Run `pwsh -NoProfile -File scripts/Test-ReviewRunWait.ps1` from a development checkout for the local fixtures. They exercise reporting and monitoring without calling providers.
+- **Problems.** Every entry in `Problems` first.
+- **Implementer.** Its status, then a short summary. When it is `blocked`, give its questions for the user to answer by rerunning with a clearer feature or corrections, and stop there. Otherwise give its assumptions and questions as points for the user's own code review.
+- **Findings.** Group them by priority. P0–P3 are agreed: keep any disagreement between the finder's and the peer's priority. `dispute` and `needs_evidence` need the user's decision: give both sides' reasoning, and do not dismiss a finding on your own. `unknown` findings are one-sided or lost evidence. Distinguish completed reviews with no findings from missing evidence (`MissingReviewOutputs`). Give the location, impact, and proposed fix succinctly. [FeatureReviewPrompts.psd1](scripts/FeatureReviewPrompts.psd1) defines the priority scale. Guideline violations are P1.
+- **[Debug] Timeline.** Wall time, then one row per agent step with provider, response time including tool work, and what it returned. Note overlap for parallel reviews and cross-checks.
+- **[Debug] Budget.** Token usage by step and in total: `UncachedInput`, `CachedInput` (cache reads), `InputCacheWrites`, and `Output`. Mark a count `not reported` if a counter it needs is missing. Use recorded spend when available, and estimate missing Codex costs as described below. Use `UsageNote` to explain derived per-turn figures.
+- **[Debug] Ask the implementer.** When the implementer's status is `implemented`, give `Implementer.ResumeCommand` in a code block tagged with `Implementer.ResumeShell`. It reopens the implementer's session read-only. Do not run it yourself. If it is empty, give `Implementer.Note`.
+- End with what is left uncommitted and any material verification limitation. Keep transcripts and raw tool outputs out of the protocol.
 
 ## Run evidence
 
-The runner saves each run in `$HOME/.feature-review/runs/<run-id>/`. Use `-EvidenceRoot` to choose another directory outside the workspace. The `transcript.jsonl` file records the request, workspace, run status, step outputs, full session IDs, timings, and reported usage. Each step's directory contains the prompt, JSON schema, provider stdout as JSONL, and stderr. Failed steps keep their available output, and the transcript records the error. These files contain the prompts and workspace output that the providers saw.
-
-## Return a concise protocol
-
-Run [Get-ReviewRunReport.ps1](scripts/Get-ReviewRunReport.ps1) with `-Transcript` set to that exact PowerShell JSONL transcript and `-Workspace` set to the run's workspace root. Report every entry in `Problems` before the findings.
-
-- **Implementer.** When the run implemented changes or continued an implementation (`Implementer.Step` is `implement` or `continue`), start with `Implementer.Status`. If it is `blocked`, the implementer found the request or corrections too unclear to implement and the reviews were skipped: give its `Summary`, any files it says it changed, and its `Questions` for the user to answer by rerunning with a clearer feature description or corrections, then stop the protocol there. Otherwise give its `Summary` briefly, then its `Assumptions` and `Questions` as points for the user's own code review.
-
-- **Timeline.** Give wall time, then one row per agent step with provider, response time including tool work, and a short account of what it returned or confirmed. Note overlap for parallel reviews and cross-checks. Include a skipped or failed step only when it helps explain the run.
-- **Budget.** Show token usage by step and in total. Use `UncachedInput`, `CachedInput` (cache reads), `InputCacheWrites`, and `Output`. When the user asks for detailed spend, show one table row per model run and combine `UncachedInput` and `InputCacheWrites` in an **Uncached + writes** column. Show cache reads and output in their own columns. Mark a count as `not reported` if any counter it needs is missing. Use provider-recorded spend when available. Estimate missing Codex costs with the rates below and label partial totals. Use `UsageNote` to explain derived per-turn figures and any overlap. A cross-check runs even when the peer reported no findings.
-- **Findings.** [FeatureReviewPrompts.psd1](scripts/FeatureReviewPrompts.psd1) defines the priority scale. Guideline violations are P1. Triage every finding by the peer's `Verdict`. Merge genuine duplicates across reviewers, keep source finding IDs, and present the location, impact, and proposed fix succinctly.
-  - **Agreed:** `confirmed`. Preserve priority disagreements between `ProposedPriority` and `PeerPriority`.
-  - **Needs a decision:** `disputed` or `needs_evidence`. Give both sides' reasoning; do not dismiss a finding on your own.
-  - **One-sided:** `not_assessed`, when the peer's cross-check completed without assessing it.
-  - **Verdict unknown:** `cross_check_unavailable`, when the peer's cross-check output is missing. This is lost evidence, not a peer decision; say the verdict is unknown and do not triage the finding as one-sided.
-  - Distinguish completed reviews with no findings, and cross-checks with an empty `assessments` array, from missing evidence (`MissingReviewOutputs`).
-- **Ask the implementer.** When the implementer's status is `implemented`, give `Implementer.ResumeCommand` in a code block tagged with `Implementer.ResumeShell` (`powershell` on Windows, `bash` elsewhere) so the user can ask the implementer about its decisions during their code review. The command reopens the implementer's own session read-only. Do not run it yourself. Mention that its answers are its recollection of the work, and that it should re-read files changed since the run. If `ResumeCommand` is empty, give `Implementer.Note` instead.
-- End with what is left uncommitted for the user to commit or check in, and any material verification limitation. Keep transcripts and raw tool outputs out of the user-facing protocol.
+Each run is saved in `$HOME/.feature-review/runs/<run ID>/`. Use `-EvidenceRoot` with the same absolute path on every command to choose another directory outside the workspace. `transcript.jsonl` records the request, workspace, step outputs, session IDs, timings, and usage. Each step's directory holds its prompt, JSON schema, provider stdout, and stderr. The launcher log and the notification log sit beside the run directory. `scripts/Get-ReviewRunStatus.ps1 -RunId '<run ID>'` shows the progress of a running run.
 
 ## Estimate Codex cost
 
-Use this snapshot of Standard short-context API prices from November 29, 2026. Rates are in USD per million tokens. [OpenAI API pricing](https://developers.openai.com/api/docs/pricing?context-length=short)
+Debug only. Use this snapshot of Standard short-context API prices from November 29, 2026. Rates are in USD per million tokens. [OpenAI API pricing](https://developers.openai.com/api/docs/pricing?context-length=short)
 
 | Model | Uncached input | Cache read | 30m cache write | 12h cache write | Output |
 |---|---:|---:|---:|---:|---:|
@@ -96,6 +102,6 @@ Use this snapshot of Standard short-context API prices from November 29, 2026. R
 | `gpt-6-astra` | 10.00 | 1.00 | 12.50 | 25.00 | 50.00 |
 | `gpt-6.1-sol` | 2.00 | 0.10 | 2.50 | 5.00 | 10.00 |
 
-For each Codex step with no `RecordedUsd`, use the row for its `Model` and the per-step token counts from the report. Price `UncachedInput` and `InputCacheWrites` at their respective rates. Multiply each token count by its rate, add the products, and divide by 1,000,000. If positive cache writes have no lifetime breakdown, apply the 30m rate and state that assumption. A reported zero write count contributes zero. Codex can emit zero when the underlying response omits the write count.
+For each Codex step with no `RecordedUsd`, use the row for its `Model` and the per-step token counts from the report. Price `UncachedInput` and `InputCacheWrites` at their respective rates. Multiply each token count by its rate, add the products, and divide by 1,000,000. If positive cache writes have no lifetime breakdown, apply the 30m rate and state that assumption. A reported zero write count contributes zero.
 
-Label the result **estimated API cost**. For a combined total, add each step's recorded cost where available and its estimate otherwise. Label the combined total as an estimate when it includes one. If the model has no rate in the table, a token counter is missing, or `UsageNote` indicates that usage includes earlier turns, report the available subtotal as partial and explain the gap.
+Label the result **estimated API cost**. For a combined total, add each step's recorded cost where available and its estimate otherwise, and label the total as an estimate when it includes one. If the model has no rate in the table, a token counter is missing, or `UsageNote` says usage includes earlier turns, report the available subtotal as partial and explain the gap.

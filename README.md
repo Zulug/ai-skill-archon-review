@@ -17,7 +17,7 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 
 ## Interface
 
-* input: workspace, request, and optional run ID
+* input: workspace, request, and optional run ID; a run ID that already started attaches to that run
    * implement: the feature or brief
    * continue: the previous run ID, the corrections, and the open findings from earlier runs
    * review only: optional feature brief
@@ -34,8 +34,10 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 * input and output: see Interface
 * flow:
    * find the workspace root
-   * [ID] start [2] `Invoke-FeatureReview.ps1` in the background with a run ID
-   * [ID] arm the waiter [4] `Watch-ReviewRun.ps1` with the host's notification tool, then end the turn
+   * [ID] start [2] `Invoke-FeatureReview.ps1 -Detach` with a run ID; it returns once the run started
+   * [ID] wait for the event, then end the turn:
+      * [ID] hosts with a notification tool (Claude Code Monitor) arm the waiter [4] `Watch-ReviewRun.ps1`
+      * [ID] other hosts (Codex) pass `-NotifySession`; [2] resumes the session with the event
 * on the event:
    * read [5] `Get-ReviewRunReport.ps1`
    * implementer blocked → return its summary and questions
@@ -46,13 +48,16 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 
 ### [2] Invoke-FeatureReview.ps1 - pwsh script (launcher)
 
-* input: workspace, feature, run ID; optional `-ContinueFrom` + `-Corrections`, `-ReviewPending`, `-Base`
+* input: workspace, feature, run ID; optional `-ContinueFrom <run ID>` + `-Corrections`, `-ReviewPending`, `-Base`, `-Detach`, `-NotifySession` + `-NotifyProvider`
 * flow:
+   * [ID] `-Detach`: starts itself in its own process and returns once `launch.json` exists, or fails with the log
+   * [ID] `-Detach` with a started run ID: attaches and starts nothing
    * [ID] rejects a second launch with the same run ID
    * [ID] writes `launch.json` and holds a lease while it runs
    * detects Plastic or git and builds the review scope guide
    * continue mode: finds the implementer's session in the earlier run
    * runs [3] `Invoke-ReviewPipeline.ps1`
+   * [ID] after the lease is released, resumes the notified session with the terminal event
 
 ### [3] Invoke-ReviewPipeline.ps1 - pwsh script
 
@@ -94,15 +99,15 @@ Each run writes to `$HOME/.feature-review/runs/<run ID>/`.
 | `<step>/schema.json` | [ID] | Codex reads the output schema from a file. |
 | `<step>/stdout.jsonl` | Flow | The step's result is parsed from it. |
 | `<step>/prompt.txt`, `<step>/stderr.log` | [D] | Diagnosis only. |
+| `<run ID>.<guid>.request.json` | [ID] | A detached launch's arguments. The launcher deletes it on start. |
+| `<run ID>.notify.json` | [ID] | The session to resume with the terminal event. |
+| `<run ID>.launcher.log`, `<run ID>.notify.log` | [D] | Launcher and notification output. A failed detached start shows the launcher log. |
 
 Disk writes cost almost nothing. The cost is in agents reading and reporting them, so release skips reading and reporting the [D] records.
 
 ## Status
 
-The code does not match this README yet:
+The code matches this README. Not yet verified with real sessions:
 
-- The report gives each finding the peer's verdict and priority, not the median priority. implement-ticket computes the median.
-- The skill does not merge duplicates or re-check open findings from earlier runs.
-- On Codex, the waiter runs with bounded 55-second timeouts and is repeated, which is polling.
-- There is no release or debug mode. The skill's protocol always includes the timeline and budget.
-- The `@triage` alias in `models.yaml` is not used.
+- On Codex, resuming the waiting session through `codex exec resume`, including while the Desktop app has it open.
+- In Claude Code, the Monitor wait inside a background subagent.

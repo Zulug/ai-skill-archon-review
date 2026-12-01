@@ -185,3 +185,89 @@ function Get-ReviewTerminalEvent($Run) {
         $lease.Dispose()
     }
 }
+
+# Starts the launcher in its own process with its output in a log beside the run directory. Returns
+# once the run has started, or throws when the launcher exits first.
+function Start-ReviewRunProcess($Run, [string]$Launcher, [hashtable]$Arguments) {
+    [void][IO.Directory]::CreateDirectory($Run.EvidenceRoot)
+    $request = "$($Run.Directory).$([guid]::NewGuid()).request.json"
+    $log = "$($Run.Directory).launcher.log"
+    Write-ReviewAtomicJson $request $Arguments
+    $pwsh = (Get-Process -Id $PID).Path
+    # Keep the log free of color codes. The launcher inherits this environment.
+    $env:NO_COLOR = '1'
+    $launcherArguments = @('-NoProfile', '-NonInteractive', '-File', $Launcher, '-Request', $request)
+    if ($IsWindows) {
+        $process = Start-Process -FilePath $pwsh -ArgumentList $launcherArguments -WindowStyle Hidden -PassThru `
+            -RedirectStandardOutput $log -RedirectStandardError "$log.err"
+        $running = { !$process.HasExited }
+    } else {
+        # The shell exits at once, so the launcher outlives the caller and its output goes only to the log.
+        $info = [Diagnostics.ProcessStartInfo]::new('/bin/sh')
+        foreach ($argument in @('-c', 'log=$1; shift; nohup "$@" </dev/null >>"$log" 2>&1 & echo $!', 'sh', $log, $pwsh) +
+            $launcherArguments) {
+            $info.ArgumentList.Add($argument)
+        }
+        $info.UseShellExecute = $false
+        $info.RedirectStandardOutput = $true
+        $shell = [Diagnostics.Process]::Start($info)
+        $launcherId = [int]$shell.StandardOutput.ReadToEnd().Trim()
+        $shell.WaitForExit()
+        $shell.Dispose()
+        $running = { [bool](Get-Process -Id $launcherId -ErrorAction SilentlyContinue) }
+    }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    while (![IO.File]::Exists($Run.Launch) -and (& $running) -and $clock.Elapsed.TotalSeconds -lt 120) {
+        Start-Sleep -Milliseconds 100
+    }
+    if ([IO.File]::Exists($Run.Launch)) { return }
+    if (& $running) { throw "Run $($Run.RunId) has not started after 120 seconds. Attach to it again or inspect $log." }
+    $detail = if ([IO.File]::Exists($log)) { (Get-Content -LiteralPath $log -Tail 20) -join "`n" }
+    throw "The launcher exited before run $($Run.RunId) started. See $log.`n$detail"
+}
+
+# The host session that the launcher resumes with the terminal event. A later attach can replace it.
+function Set-ReviewRunNotification($Run, [hashtable]$Target) {
+    [void][IO.Directory]::CreateDirectory($Run.EvidenceRoot)
+    $path = "$($Run.Directory).notify.json"
+    $temporary = "$path.$([guid]::NewGuid()).tmp"
+    [IO.File]::WriteAllText($temporary, (ConvertTo-Json -InputObject $Target -Compress))
+    [IO.File]::Move($temporary, $path, $true)
+}
+
+function Send-ReviewRunNotification($Run) {
+    $path = "$($Run.Directory).notify.json"
+    if (![IO.File]::Exists($path)) { return }
+    try {
+        $target = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+        $event = Get-ReviewTerminalEvent $Run
+        if (!$event) { return }
+        . (Join-Path $PSScriptRoot 'ReviewSession.ps1')
+        $prompt = "Feature Review run $($Run.RunId) ended. Terminal event: $event`n" +
+            'Continue the feature-review skill at "On the event".'
+        switch -CaseSensitive ($target.Provider) {
+            'codex' {
+                $executable = Get-CodexExecutable
+                $arguments = @('exec', '--skip-git-repo-check', 'resume', $target.Session, '-')
+            }
+            'claude' {
+                $executable = Get-ClaudeExecutable
+                $arguments = @('--print', '--resume', $target.Session)
+                # A launcher started from Claude Code must not look like a nested session.
+                Remove-Item Env:CLAUDECODE -ErrorAction Ignore
+            }
+            default { throw "Unsupported provider. Provider=$($target.Provider)" }
+        }
+        if (!$executable) { throw "Install the $($target.Provider) CLI." }
+        $log = "$($Run.Directory).notify.log"
+        Push-Location -LiteralPath $target.Workspace
+        try {
+            $prompt | & $executable @arguments *> $log
+        } finally {
+            Pop-Location
+        }
+        if ($LASTEXITCODE) { Write-Warning "Resuming session $($target.Session) failed with exit code $LASTEXITCODE. See $log." }
+    } catch {
+        Write-Warning "Could not deliver the terminal event of run $($Run.RunId). $($_.Exception.Message)"
+    }
+}

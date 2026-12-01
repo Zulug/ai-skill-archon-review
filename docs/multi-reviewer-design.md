@@ -35,9 +35,9 @@ and each peer votes its cross-check verdict.
 | P1 + P3 (two reviewers) | P3 |
 | P1 + dispute (two reviewers) | dispute |
 
-The fix threshold is a median of P0–P2. With two reviewers this matches the current rule:
-the peer confirms and both rate the finding P0–P2. The report groups findings by the median:
-P0–P3 is agreed, and `dispute` or `needs_evidence` needs the user's decision.
+The report computes this median for each finding. A caller that fixes findings by priority uses
+the median, for example fixing P0–P2. The report groups findings by the median: P0–P3 is agreed,
+and `dispute` or `needs_evidence` needs the user's decision.
 
 ## Duplicates
 
@@ -54,7 +54,6 @@ merges the duplicates into one issue.
   `PeerPriority` per finding, which become per-peer votes plus the median.
 - Prefix finding IDs with their reviewer, such as `b/F1`, because each reviewer chooses its
   own IDs. Each cross-check must assess every peer finding exactly once.
-- implement-ticket's fix rule becomes the median threshold.
 
 ## Independence and cost
 

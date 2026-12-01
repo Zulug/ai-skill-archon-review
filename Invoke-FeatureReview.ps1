@@ -1,6 +1,9 @@
 #Requires -Version 7.3
 [CmdletBinding(DefaultParameterSetName = 'Implement')]
 param(
+    [Parameter(ParameterSetName = 'Implement')]
+    [Parameter(ParameterSetName = 'Review')]
+    [Parameter(ParameterSetName = 'Continue')]
     [string]$Workspace = (Get-Location).Path,
     # In continue mode, the original request the reviewers check the changes against.
     [Parameter(Mandatory, ParameterSetName = 'Implement')]
@@ -8,22 +11,87 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Continue')]
     [string]$Feature,
     [Parameter(Mandatory, ParameterSetName = 'Review')][switch]$ReviewPending,
-    # The transcript of an earlier run in this workspace whose implementer session applies the
-    # corrections before the review: the run that implemented, or a later continue run.
+    # The run ID or transcript of an earlier run in this workspace whose implementer session applies
+    # the corrections before the review: the run that implemented, or a later continue run.
     [Parameter(Mandatory, ParameterSetName = 'Continue')][string]$ContinueFrom,
     [Parameter(Mandatory, ParameterSetName = 'Continue')][string]$Corrections,
     # Git only: also review commits since the branch split from this revision, such as main.
+    [Parameter(ParameterSetName = 'Implement')]
+    [Parameter(ParameterSetName = 'Review')]
+    [Parameter(ParameterSetName = 'Continue')]
     [string]$Base,
+    [Parameter(ParameterSetName = 'Implement')]
+    [Parameter(ParameterSetName = 'Review')]
+    [Parameter(ParameterSetName = 'Continue')]
     [string]$EvidenceRoot = (Join-Path $HOME '.feature-review/runs'),
-    [guid]$RunId = [guid]::NewGuid()
+    [Parameter(ParameterSetName = 'Implement')]
+    [Parameter(ParameterSetName = 'Review')]
+    [Parameter(ParameterSetName = 'Continue')]
+    [guid]$RunId = [guid]::NewGuid(),
+    # Start the run in its own process and return once it has started. With an existing run ID,
+    # attach to that run instead of starting another.
+    [Parameter(ParameterSetName = 'Implement')]
+    [Parameter(ParameterSetName = 'Review')]
+    [Parameter(ParameterSetName = 'Continue')]
+    [switch]$Detach,
+    # The host session to resume with the terminal event when the run ends.
+    [Parameter(ParameterSetName = 'Implement')]
+    [Parameter(ParameterSetName = 'Review')]
+    [Parameter(ParameterSetName = 'Continue')]
+    [string]$NotifySession,
+    [Parameter(ParameterSetName = 'Implement')]
+    [Parameter(ParameterSetName = 'Review')]
+    [Parameter(ParameterSetName = 'Continue')]
+    [ValidateSet('codex', 'claude')][string]$NotifyProvider,
+    # Internal: the saved arguments of a detached launch.
+    [Parameter(Mandatory, ParameterSetName = 'Request')][string]$Request
 )
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'scripts/ReviewRun.ps1')
 
-$mode = switch ($PSCmdlet.ParameterSetName) { 'Review' { 'review' } 'Continue' { 'continue' } default { 'implement' } }
-$workspacePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Workspace)
+if ($Request) {
+    $saved = [IO.File]::ReadAllText($Request) | ConvertFrom-Json -AsHashtable
+    [IO.File]::Delete($Request)
+    & $PSCommandPath @saved
+    return
+}
+
+if ([bool]$NotifySession -ne [bool]$NotifyProvider) { throw 'Supply both -NotifySession and -NotifyProvider.' }
 $run = Get-ReviewRunPaths $RunId $EvidenceRoot
+$workspacePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Workspace)
+if ($NotifySession) {
+    Set-ReviewRunNotification $run @{ Provider = $NotifyProvider; Session = $NotifySession; Workspace = $workspacePath }
+}
+
+if ($Detach) {
+    if (![IO.File]::Exists($run.Launch)) {
+        $saved = @{}
+        foreach ($key in $PSBoundParameters.Keys) {
+            if ($key -cnotin @('Detach', 'NotifySession', 'NotifyProvider')) { $saved[$key] = $PSBoundParameters[$key] }
+        }
+        $saved.Workspace = $workspacePath
+        $saved.EvidenceRoot = $run.EvidenceRoot
+        $saved.RunId = $run.RunId
+        if ($ReviewPending) { $saved.ReviewPending = $true }
+        Start-ReviewRunProcess $run $PSCommandPath $saved
+    }
+    $event = Get-ReviewTerminalEvent $run
+    [ordered]@{
+        RunId = $run.RunId
+        State = if ($event) { 'terminal' } else { 'running' }
+        Event = if ($event) { $event | ConvertFrom-Json }
+    } | ConvertTo-Json -Compress -Depth 5
+    return
+}
+
+$mode = switch ($PSCmdlet.ParameterSetName) { 'Review' { 'review' } 'Continue' { 'continue' } default { 'implement' } }
+if ($ContinueFrom) {
+    $earlierRun = [guid]::Empty
+    if ([guid]::TryParse($ContinueFrom, [ref]$earlierRun)) {
+        $ContinueFrom = (Get-ReviewRunPaths $earlierRun $EvidenceRoot).Transcript
+    }
+}
 $launch = @{ Workspace = $workspacePath; Mode = $mode; Feature = $Feature; ContinueFrom = $ContinueFrom }
 
 # Missing revisions and failed repository probes are handled by the caller.
@@ -72,7 +140,7 @@ try {
     $sourceImplementer = $null
     if ($mode -eq 'continue') {
         if ([string]::IsNullOrWhiteSpace($Corrections)) { throw 'Supply the corrections for the implementer.' }
-        $source = & (Join-Path $PSScriptRoot 'scripts\Get-ReviewRunReport.ps1') -Transcript $ContinueFrom -Workspace $root |
+        $source = & (Join-Path $PSScriptRoot 'scripts/Get-ReviewRunReport.ps1') -Transcript $ContinueFrom -Workspace $root -Traces |
             ConvertFrom-Json
         $sourceImplementer = $source.Implementer
         if (-not $source.Completed) { throw "The earlier run has not completed. RunId=$($source.RunId)" }
@@ -90,4 +158,5 @@ try {
     throw
 } finally {
     $lease.Dispose()
+    Send-ReviewRunNotification $run
 }
