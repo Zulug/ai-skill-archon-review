@@ -46,6 +46,7 @@ function New-ReviewProviderProcessInfo([string]$Provider, [string]$Executable, [
     $info.StandardOutputEncoding = $script:ReviewUtf8
     $info.StandardErrorEncoding = $script:ReviewUtf8
     $info.EnvironmentVariables['PYTHONDONTWRITEBYTECODE'] = '1'
+    $info.EnvironmentVariables.Remove('FEATURE_REVIEW_IMPLEMENTER_PERMISSIONS') | Out-Null
     if ($Provider -ceq 'claude') {
         $info.EnvironmentVariables.Remove('CLAUDECODE')
         # Keep the Claude prompt prefix consistent across fresh and resumed turns.
@@ -82,20 +83,25 @@ function Get-ReviewProviderArguments {
         [string]$Workspace,
         [string]$Schema,
         [string]$SchemaPath,
-        [switch]$WriteAccess
+        [switch]$WriteAccess,
+        [switch]$FullAccess
     )
 
     if ($Provider -ceq 'codex') {
         $arguments = @('--ask-for-approval', 'never', 'exec', '--skip-git-repo-check', '--json',
             '--output-schema', $SchemaPath, '--model', $Model, '-c', "model_reasoning_effort=$Effort")
-        $sandbox = if ($WriteAccess) { 'workspace-write' } else { 'read-only' }
+        $sandbox = if (!$WriteAccess) { 'read-only' }
+            elseif ($FullAccess) { 'danger-full-access' }
+            else { 'workspace-write' }
         $arguments += @('--sandbox', $sandbox)
         $arguments += Get-CodexSessionSettings $Workspace
         if ($SessionId -ne [guid]::Empty) { $arguments += @('resume', $SessionId.ToString()) }
         return $arguments + '-'
     }
     if ($Provider -ceq 'claude') {
-        $permission = if ($WriteAccess) { 'acceptEdits' } else { 'plan' }
+        $permission = if (!$WriteAccess) { 'plan' }
+            elseif ($FullAccess) { 'bypassPermissions' }
+            else { 'acceptEdits' }
         $arguments = @('--print', '--output-format', 'stream-json', '--json-schema', $Schema,
             '--model', $Model, '--effort', $Effort, '--setting-sources', 'project,user',
             '--permission-mode', $permission, '--strict-mcp-config')

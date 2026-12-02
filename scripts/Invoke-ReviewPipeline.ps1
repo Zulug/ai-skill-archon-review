@@ -63,6 +63,7 @@ function Start-ReviewStep([hashtable]$Spec) {
         model = @{ requested = $Spec.Model }
         effort = $Spec.Effort
     }
+    if ($Spec.WriteAccess) { $binding.implementer_permissions = $Spec.ImplementerPermissions }
     Write-ReviewRunRecord $Run 'node_start' @{
         step = $Spec.Id; execution = @{ binding = $binding }; evidence = $Spec.Id
         resume_session_id = if ($Spec.SessionId -ne [guid]::Empty) { $Spec.SessionId.ToString() }
@@ -76,7 +77,8 @@ function Start-ReviewStep([hashtable]$Spec) {
     try {
         $arguments = Get-ReviewProviderArguments -Provider $Spec.Provider -SessionId $Spec.SessionId `
             -Model $Spec.Model -Effort $Spec.Effort -Workspace $Workspace -Schema $Spec.Schema `
-            -SchemaPath $schemaPath -WriteAccess:$Spec.WriteAccess
+            -SchemaPath $schemaPath -WriteAccess:$Spec.WriteAccess `
+            -FullAccess:($Spec.ImplementerPermissions -ceq 'full-access')
         $info = New-ReviewProviderProcessInfo $Spec.Provider $executables[$Spec.Provider] $arguments $Workspace
         $step.StdoutFile = [IO.File]::Open($step.StdoutPath, 'CreateNew', 'Write', 'Read')
         $step.StderrFile = [IO.File]::Open((Join-Path $directory 'stderr.log'), 'CreateNew', 'Write', 'Read')
@@ -206,8 +208,14 @@ try {
     $prompts = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'FeatureReviewPrompts.psd1')
 
     if ($Mode -ne 'review') {
+        $implementerPermissions = $env:FEATURE_REVIEW_IMPLEMENTER_PERMISSIONS
+        if (!$implementerPermissions) { $implementerPermissions = 'default' }
+        if ($implementerPermissions -cnotin @('default', 'full-access')) {
+            throw 'Set FEATURE_REVIEW_IMPLEMENTER_PERMISSIONS to default or full-access.'
+        }
         $implementation = $models.implementer + @{
             Id = $Mode; WriteAccess = $true; Schema = $prompts.ImplementSchema; SessionId = [guid]::Empty
+            ImplementerPermissions = $implementerPermissions
             Prompt = $prompts.Implement -f $Feature, $prompts.ImplementRules, $prompts.SearchRules
         }
         if ($Mode -eq 'continue') {

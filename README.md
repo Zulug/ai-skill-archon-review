@@ -21,6 +21,7 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
    * implement: the feature or brief
    * continue: the previous run ID, the corrections, and the open findings from earlier runs
    * review only: optional feature brief
+   * [ID] `FEATURE_REVIEW_IMPLEMENTER_PERMISSIONS=full-access` gives the implementer full access for implementation and correction rounds
 * output: one result
    * status: `findings_ready`, `implementer_blocked`, or `failed` with the cause
    * implementer: status, summary, assumptions, questions
@@ -58,6 +59,9 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 
 * reads `models.yaml` for `@implementer`, `@reviewer-a`, `@reviewer-b`
 * `implement` (fresh session) or `continue` (resumes the implementer's own session with the corrections)
+* [ID] defaults to `workspace-write` for the Codex implementer and `acceptEdits` for the Claude implementer
+* [ID] with full access enabled, uses `danger-full-access` for the Codex implementer and `bypassPermissions` for the Claude implementer
+* [ID] records the selected implementer policy in the step binding
 * if the implementer returns `blocked`, stops; no reviews
 * `review_a` and `review_b` in parallel, read-only. Each starts fresh on the first review and resumes its own session on correction rounds. Each checks the full current change.
 * `cross_check_a` and `cross_check_b` in parallel: each resumes its own reviewer session with the peer's findings and gives a verdict (`confirmed`, `disputed`, `needs_evidence`) and priority
