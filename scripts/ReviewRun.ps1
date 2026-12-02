@@ -1,5 +1,40 @@
 #Requires -Version 7.3
 
+function Get-ReviewContinuation([string]$Transcript, [string]$Workspace) {
+    $report = Join-Path $PSScriptRoot 'Get-ReviewRunReport.ps1'
+    $seen = [Collections.Generic.HashSet[string]]::new()
+    $implementer = $null
+    do {
+        $source = & $report -Transcript $Transcript -Workspace $Workspace -IncludeContinuation | ConvertFrom-Json
+        if (!$source.Completed) { throw "The earlier run has not completed. RunId=$($source.RunId)" }
+        if (!$seen.Add($source.RunId)) { throw "The continuation history repeats a run. RunId=$($source.RunId)" }
+        if (!$implementer) {
+            $implementer = $source.Implementer
+            if (!$implementer.SessionId -or !$implementer.Provider -or !$implementer.Model -or !$implementer.Effort) {
+                throw "The earlier run has no implementer session to continue. RunId=$($source.RunId), Note=$($implementer.Note)"
+            }
+        }
+        $Transcript = $source.ContinueFrom
+    } while ($source.Implementer.Status -eq 'blocked' -and $Transcript)
+
+    $reviewers = @{}
+    if ($source.Implementer.Status -ne 'blocked') {
+        if ($source.MissingReviewOutputs.Count) {
+            throw "The earlier run is missing review outputs: $($source.MissingReviewOutputs -join ', '). RunId=$($source.RunId)"
+        }
+        foreach ($side in 'a', 'b') {
+            $session = $source.ReviewerSessions.$side
+            $id = [guid]::Empty
+            if (!$session.Provider -or !$session.Model -or !$session.Effort -or
+                ![guid]::TryParseExact($session.SessionId, 'D', [ref]$id) -or $id -eq [guid]::Empty) {
+                throw "The earlier run has no reviewer $side session to continue. RunId=$($source.RunId)"
+            }
+            $reviewers[$side] = $session
+        }
+    }
+    @{ SourceImplementer = $implementer; SourceReviewers = $reviewers }
+}
+
 function Get-ReviewRunPaths([guid]$RunId, [string]$EvidenceRoot) {
     if ($RunId -eq [guid]::Empty) { throw 'Use a nonzero GUID for -RunId.' }
     $evidence = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($EvidenceRoot)

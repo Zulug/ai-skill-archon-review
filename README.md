@@ -51,7 +51,7 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
    * [ID] rejects a second launch with the same run ID
    * [ID] writes `launch.json` and holds a lease while it runs
    * detects Plastic or git and builds the review scope guide
-   * continue mode: finds the implementer's session in the earlier run
+   * continue mode: finds the implementer's session and the latest completed reviewer sessions in the run history
    * runs [3] `Invoke-ReviewPipeline.ps1`
 
 ### [3] Invoke-ReviewPipeline.ps1 - pwsh script
@@ -59,7 +59,7 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 * reads `models.yaml` for `@implementer`, `@reviewer-a`, `@reviewer-b`
 * `implement` (fresh session) or `continue` (resumes the implementer's own session with the corrections)
 * if the implementer returns `blocked`, stops; no reviews
-* `review_a` and `review_b` in parallel, fresh read-only sessions
+* `review_a` and `review_b` in parallel, read-only. Each starts fresh on the first review and resumes its own session on correction rounds. Each checks the full current change.
 * `cross_check_a` and `cross_check_b` in parallel: each resumes its own reviewer session with the peer's findings and gives a verdict (`confirmed`, `disputed`, `needs_evidence`) and priority
 * [ID] records `workflow_complete`
 
@@ -89,7 +89,7 @@ Each run writes to `$HOME/.feature-review/runs/<run ID>/`.
 | `lease` | [ID] | Held while the launcher runs. Its release is the completion signal. It also blocks a second launch with the same ID. |
 | `launch.json` | [ID] | Shows the launcher started. Holds the workspace and mode the outcome check needs. |
 | `transcript.jsonl` | Flow | Step outputs and session IDs. The report and continue mode read it. |
-| Usage and timing fields in the transcript | [D] | Only the budget and timeline read them. |
+| Usage and timing fields in the transcript | [D] | The report uses them for timing and per-turn usage, including across correction rounds. |
 | `terminal.json` | [ID] | Verified outcome. Lets a reattach replay the event. |
 | `<step>/schema.json` | [ID] | Codex reads the output schema from a file. |
 | `<step>/stdout.jsonl` | Flow | The step's result is parsed from it. |

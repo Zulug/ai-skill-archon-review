@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory)][string]$Transcript,
     # Use the workspace the run started in.
-    [string]$Workspace = (Get-Location).Path
+    [string]$Workspace = (Get-Location).Path,
+    [switch]$IncludeContinuation
 )
 
 $ErrorActionPreference = 'Stop'
@@ -70,8 +71,10 @@ function Get-UsageDelta($Total, $Prior) {
 
 $expected = @{ review_a = 'findings'; review_b = 'findings'; cross_check_a = 'assessments'; cross_check_b = 'assessments' }
 $outputs = @{}
+$nodesByStep = @{}
 $completedNodes = @($events | Where-Object type -eq 'node_complete')
 foreach ($node in $completedNodes) {
+    $nodesByStep[$node.step] = $node
     if ($node.output) { $outputs[$node.step] = $node.output }
 }
 
@@ -168,15 +171,17 @@ function Set-ResumedTurnUsage($Step, $PriorTokens, $PriorUsd, [string]$PriorLabe
         }
     }
 }
-foreach ($check in @($steps | Where-Object { $_.Step -like 'cross_check_*' })) {
-    $reviewStep = 'review_' + $check.Step.Substring($check.Step.Length - 1)
-    $review = $steps | Where-Object Step -eq $reviewStep | Select-Object -First 1
-    Set-ResumedTurnUsage $check $review.Tokens $review.RecordedUsd $reviewStep
-}
-# The continue step records the session's usage before the turn.
-$continueNode = $completedNodes | Where-Object step -eq 'continue' | Select-Object -Last 1
-foreach ($step in @($steps | Where-Object Step -eq 'continue')) {
-    Set-ResumedTurnUsage $step (Read-TokenUsage $continueNode.prior_tokens) $continueNode.prior_cost_usd 'the earlier implementer turns'
+foreach ($step in $steps) {
+    $node = $nodesByStep[$step.Step]
+    if ($step.Step -like 'cross_check_*') {
+        $reviewStep = $step.Step.Replace('cross_check_', 'review_')
+        $review = $nodesByStep[$reviewStep]
+        Set-ResumedTurnUsage $step (Read-TokenUsage $review.tokens) $review.cost_usd $reviewStep
+    } elseif ($step.Step -eq 'continue') {
+        Set-ResumedTurnUsage $step (Read-TokenUsage $node.prior_tokens) $node.prior_cost_usd 'the earlier implementer turns'
+    } elseif ($step.Step -like 'review_*' -and ($node.prior_tokens -or $null -ne $node.prior_cost_usd)) {
+        Set-ResumedTurnUsage $step (Read-TokenUsage $node.prior_tokens) $node.prior_cost_usd 'the earlier reviewer turns'
+    }
 }
 
 $tokenTotals = [ordered]@{}
@@ -266,7 +271,7 @@ if ($done -and $missingOutputs.Count) {
     $problems.Insert(0, "The run completed, but these outputs are missing: $($missingOutputs -join ', '). Their verdicts are unknown.")
 }
 
-[pscustomobject]@{
+$report = [ordered]@{
     RunId = $start.workflow_id
     Completed = [bool]$done
     WallSeconds = $(if ($done) { [math]::Round((([datetimeoffset]$done.ts) - ([datetimeoffset]$start.ts)).TotalSeconds, 3) })
@@ -280,4 +285,18 @@ if ($done -and $missingOutputs.Count) {
     Findings = $findings
     Implementer = $implementer
     Transcript = $log.FullName
-} | ConvertTo-Json -Depth 10
+}
+if ($IncludeContinuation) {
+    $report.ContinueFrom = $start.continue_from
+    $report.ReviewerSessions = @{}
+    foreach ($side in 'a', 'b') {
+        $node = $nodesByStep["cross_check_$side"]
+        if (!$node) { continue }
+        $binding = $node.execution.binding
+        $report.ReviewerSessions[$side] = @{
+            Provider = $binding.provider; Model = $binding.model.requested; Effort = $binding.effort
+            SessionId = $node.session_id; Tokens = $node.tokens; CostUsd = $node.cost_usd
+        }
+    }
+}
+$report | ConvertTo-Json -Depth 10

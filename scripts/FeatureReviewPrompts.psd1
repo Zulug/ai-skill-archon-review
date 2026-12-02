@@ -97,6 +97,12 @@ Return JSON matching the output schema. Return an empty findings array when noth
 Return an empty assessments array.
 {4}
 '@
+    ReviewContinuation = @'
+This is a new review round after corrections. Use your earlier investigation to guide the
+review. Read the current diff and review the full change again, including code changed since
+the last round. Verify every finding against the current code. Report any issue that still
+applies and any new issue. Leave out resolved findings and earlier assessments.
+'@
     CodexReviewMethod = @'
 
 Use the bundled $review-agent skill for this review. Automatic skill instructions are disabled.

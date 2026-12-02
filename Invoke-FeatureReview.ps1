@@ -69,21 +69,14 @@ try {
         $Feature = if ($Base) { "Review the changes since $Base for actionable issues." }
             else { 'Review the existing uncommitted changes for actionable issues.' }
     }
-    $sourceImplementer = $null
+    $continuation = @{}
     if ($mode -eq 'continue') {
         if ([string]::IsNullOrWhiteSpace($Corrections)) { throw 'Supply the corrections for the implementer.' }
-        $source = & (Join-Path $PSScriptRoot 'scripts\Get-ReviewRunReport.ps1') -Transcript $ContinueFrom -Workspace $root |
-            ConvertFrom-Json
-        $sourceImplementer = $source.Implementer
-        if (-not $source.Completed) { throw "The earlier run has not completed. RunId=$($source.RunId)" }
-        if (-not $sourceImplementer.SessionId -or -not $sourceImplementer.Provider -or
-            -not $sourceImplementer.Model -or -not $sourceImplementer.Effort) {
-            throw "The earlier run has no implementer session to continue. RunId=$($source.RunId), Note=$($sourceImplementer.Note)"
-        }
+        $continuation = Get-ReviewContinuation $ContinueFrom $root
     }
 
-    & (Join-Path $PSScriptRoot 'scripts/Invoke-ReviewPipeline.ps1') -Workspace $root -Mode $mode `
-        -Feature $Feature -VcsGuide $vcsGuide -Corrections $Corrections -SourceImplementer $sourceImplementer `
+    & (Join-Path $PSScriptRoot 'scripts/Invoke-ReviewPipeline.ps1') @continuation -Workspace $root -Mode $mode `
+        -Feature $Feature -VcsGuide $vcsGuide -Corrections $Corrections `
         -ContinueFrom $ContinueFrom -EvidenceRoot $EvidenceRoot -Run $run
 } catch {
     Write-ReviewRunFailure $run $launch $_.Exception.Message

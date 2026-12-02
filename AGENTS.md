@@ -38,9 +38,9 @@ Changes to the report contract or fix rule need a matching change in implement-t
 
 ## Prompt cache
 
-Preserve prompt-cache reuse when changing the pipeline. The initial implementer and each independent review start fresh. A zero cache read on the first model request is expected only for these fresh sessions. Fresh sessions can also hit an existing cache.
+Preserve prompt-cache reuse when changing the pipeline. The initial implementer and the first independent reviews start fresh. A zero cache read on the first model request is expected only for these fresh sessions. Fresh sessions can also hit an existing cache.
 
-Each correction resumes the original implementer session. Each cross-check resumes its own reviewer session. Keep the provider, model, effort, tool settings, and output schema consistent across the two turns.
+Each correction resumes the original implementer session. Later reviews and each cross-check resume their own reviewer sessions. Keep the provider, model, effort, tool settings, and output schema consistent across turns.
 
 In pipeline tests, use provider logs to check the first model request of each turn. Record the step, session ID, cached input tokens, and total input tokens for that request. Every continuation and cross-check should read cached input on its first request. Report a zero as a cache miss even if later requests hit. Report missing request-level counters as an unverified check.
 

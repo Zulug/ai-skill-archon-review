@@ -8,6 +8,7 @@ param(
     [Parameter(Mandatory)][string]$EvidenceRoot,
     [string]$Corrections,
     $SourceImplementer,
+    [hashtable]$SourceReviewers = @{},
     [string]$ContinueFrom,
     [hashtable]$Run
 )
@@ -176,12 +177,18 @@ try {
     if ($ContinueFrom) { $launch.ContinueFrom = (Get-Item -LiteralPath $ContinueFrom).FullName }
     Write-ReviewRunStart $Run $launch $VcsGuide
 
-    $aliases = @('reviewer-a', 'reviewer-b')
+    $aliases = @(foreach ($side in 'a', 'b') { if (!$SourceReviewers[$side]) { "reviewer-$side" } })
     if ($Mode -eq 'implement') { $aliases += 'implementer' }
     $models = Get-ReviewModels $aliases
     if ($SourceImplementer) {
         $models.implementer = @{
             Provider = $SourceImplementer.Provider; Model = $SourceImplementer.Model; Effort = $SourceImplementer.Effort
+        }
+    }
+    foreach ($side in $SourceReviewers.Keys) {
+        $session = $SourceReviewers[$side]
+        $models["reviewer-$side"] = @{
+            Provider = $session.Provider; Model = $session.Model; Effort = $session.Effort
         }
     }
     $executables = @{}
@@ -223,11 +230,19 @@ try {
             $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
             $prompts.CodexReviewMethod -f (Join-Path $codexHome 'skills/.system/review-agent/SKILL.md')
         }
-        $reviewer + @{
+        $spec = $reviewer + @{
             Id = "review_$side"; Schema = $prompts.ReviewSchema
             Prompt = $prompts.Review -f $Feature, $VcsGuide, $prompts.ReadOnly, $prompts.SearchRules, $reviewMethod
             SessionId = [guid]::Empty; WriteAccess = $false
         }
+        $session = $SourceReviewers[$side]
+        if ($session) {
+            $spec.Prompt = $prompts.ReviewContinuation + "`n`n" + $spec.Prompt
+            $spec.SessionId = [guid]$session.SessionId
+            $spec.PriorTokens = $session.Tokens
+            $spec.PriorCostUsd = $session.CostUsd
+        }
+        $spec
     }
     $reviews = Invoke-ReviewSteps $reviewSpecs
     $crossCheckSpecs = foreach ($spec in $reviewSpecs) {

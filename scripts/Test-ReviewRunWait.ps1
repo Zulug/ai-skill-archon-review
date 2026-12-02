@@ -96,6 +96,65 @@ try {
     try { (Start-ReviewRun $run $launch).Dispose() } catch { $duplicateRejected = $true }
     Assert-True ($duplicateRejected -and (& $watch @attach -TimeoutSeconds 1) -ceq $eventLine) 'A repeated launch changed the run.'
 
+    $bindings = @{
+        a = @{ binding = @{ provider = 'codex'; model = @{ requested = 'fixture-a' }; effort = 'high' } }
+        b = @{ binding = @{ provider = 'claude'; model = @{ requested = 'fixture-b' }; effort = 'low' } }
+    }
+    $sessions = @{ a = [guid]::NewGuid().ToString('D'); b = [guid]::NewGuid().ToString('D') }
+    $sourceTranscript = $null
+    foreach ($stage in 'first', 'blocked', 'resumed') {
+        $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        $mode = if ($stage -eq 'first') { 'implement' } else { 'continue' }
+        $fixtureLaunch = @{ Workspace = $workspace; Feature = 'Fixture'; Mode = $mode; ContinueFrom = $sourceTranscript }
+        $lease = Start-ReviewRun $run $fixtureLaunch
+        try {
+            Write-ReviewRunStart $run $fixtureLaunch
+            $status = if ($stage -eq 'blocked') { 'blocked' } else { 'implemented' }
+            Write-ReviewRunRecord $run 'node_complete' @{
+                step = $mode; output = @{ status = $status; summary = 'Fixture' }
+                session_id = $sessions.a; execution = $bindings.a
+            }
+            if ($stage -ne 'blocked') {
+                $priorTokens = if ($stage -eq 'resumed') { @{ input = 100; cacheRead = 50; cacheWrite = 0; output = 10 } }
+                $priorCost = if ($stage -eq 'resumed') { 0.30 }
+                foreach ($side in 'a', 'b') {
+                    Write-ReviewRunRecord $run 'node_complete' @{
+                        step = "review_$side"; output = @{ findings = @() }; session_id = $sessions[$side]
+                        execution = $bindings[$side]; prior_tokens = $(if ($side -eq 'a') { $priorTokens })
+                        prior_cost_usd = $(if ($side -eq 'b') { $priorCost })
+                        tokens = @{ input = 130; cacheRead = 60; cacheWrite = 0; output = 14 }; cost_usd = $(if ($side -eq 'b') { 0.4 })
+                    }
+                    Write-ReviewRunRecord $run 'node_complete' @{
+                        step = "cross_check_$side"; output = @{ assessments = @() }; session_id = $sessions[$side]
+                        execution = $bindings[$side]; tokens = @{ input = 160; cacheRead = 70; cacheWrite = 0; output = 16 }
+                        cost_usd = $(if ($side -eq 'b') { 0.45 })
+                    }
+                }
+            }
+            Write-ReviewRunRecord $run 'workflow_complete' @{ status = $status } -Durable
+        } finally {
+            $lease.Dispose()
+        }
+        if ($stage -eq 'blocked') {
+            $continuation = Get-ReviewContinuation $run.Transcript $workspace
+            Assert-True ($continuation.SourceImplementer.Step -ceq 'continue' -and
+                $continuation.SourceReviewers.a.SessionId -ceq $sessions.a -and
+                $continuation.SourceReviewers.a.Tokens.input -eq 160 -and
+                $continuation.SourceReviewers.b.SessionId -ceq $sessions.b -and
+                $continuation.SourceReviewers.b.Effort -ceq 'low' -and
+                $continuation.SourceReviewers.b.CostUsd -eq 0.45) 'A blocked correction lost the prior reviewer sessions or their usage.'
+        } elseif ($stage -eq 'resumed') {
+            $steps = (& $getReport -Transcript $run.Transcript -Workspace $workspace | ConvertFrom-Json).Steps
+            $reviewA = $steps | Where-Object Step -eq 'review_a'
+            $checkA = $steps | Where-Object Step -eq 'cross_check_a'
+            $reviewB = $steps | Where-Object Step -eq 'review_b'
+            $checkB = $steps | Where-Object Step -eq 'cross_check_b'
+            Assert-True ($reviewA.Tokens.Output -eq 4 -and $checkA.Tokens.Output -eq 2 -and
+                $reviewB.RecordedUsd -eq 0.10 -and $checkB.RecordedUsd -eq 0.05) 'Resumed reviewer usage includes earlier turns.'
+        }
+        $sourceTranscript = $run.Transcript
+    }
+
     foreach ($scenario in 'failed', 'early', 'incomplete', 'blocked', 'interrupted_before_start') {
         $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
         $lease = Start-ReviewRun $run $launch
