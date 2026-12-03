@@ -63,6 +63,7 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 * [ID] defaults to `workspace-write` for the Codex implementer and `acceptEdits` for the Claude implementer
 * [ID] with full access enabled, uses `danger-full-access` for the Codex implementer and `bypassPermissions` for the Claude implementer
 * [ID] records the selected implementer policy in the step binding
+* [ID] a reviewer can run Gemini through Antigravity CLI (provider `agy`). It runs in agy's auto mode inside its terminal sandbox. Permission rules deny the file-writing tool, MCP tools, and web access. Commands are not restricted, so the read-only prompt keeps them from writing. The implementer cannot use agy
 * if the implementer returns `blocked`, stops; no reviews
 * `review_a` and `review_b` in parallel, read-only. Each starts fresh on the first review and resumes its own session on correction rounds. Each checks the full current change.
 * `cross_check_a` and `cross_check_b` in parallel: each resumes its own reviewer session with the peer's findings and gives a verdict (`confirmed`, `disputed`, `needs_evidence`) and priority
@@ -100,7 +101,7 @@ Each run writes to `$HOME/.feature-review/runs/<run ID>/`.
 | `transcript.jsonl` | Flow | Step outputs and session IDs. The report and continue mode read it. |
 | Usage and timing fields in the transcript | [D] | The report uses them for timing and per-turn usage, including across correction rounds. |
 | `terminal.json` | [ID] | Verified outcome. Lets a reattach replay the event. |
-| `<step>/schema.json` | [ID] | Codex reads the output schema from a file. |
+| `<step>/schema.json` | [ID] | Codex and agy read the output schema from a file. |
 | `<step>/stdout.jsonl` | Flow | The step's result is parsed from it. |
 | `<step>/prompt.txt`, `<step>/stderr.log` | [D] | Diagnosis only. |
 

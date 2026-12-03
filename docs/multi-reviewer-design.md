@@ -58,7 +58,7 @@ merges the duplicates into one issue.
 
 ## Independence and cost
 
-Only Codex and Claude are in use, so a third reviewer repeats a provider and tends to miss
+With only two providers in use, a third reviewer repeats a provider and tends to miss
 and confirm the same things as its twin. Make it differ on purpose, by model, effort, or
 focus, such as guidelines and style only or correctness and concurrency only.
 

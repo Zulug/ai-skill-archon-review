@@ -22,9 +22,12 @@ function Get-ReviewModels([string[]]$Aliases) {
     $models = @{}
     foreach ($alias in $Aliases) {
         $model = $settings.aliases."@$alias"
-        if ($model.provider -cnotin @('codex', 'claude') -or $model.model -isnot [string] -or
+        if ($model.provider -cnotin @('codex', 'claude', 'agy') -or $model.model -isnot [string] -or
             $model.effort -isnot [string] -or !$model.model.Trim() -or !$model.effort.Trim()) {
             throw "Set a provider, model, and effort for @$alias in models.yaml."
+        }
+        if ($model.provider -ceq 'agy' -and $alias -cnotlike 'reviewer-*') {
+            throw "The agy provider runs reviewers only. Choose codex or claude for @$alias in models.yaml."
         }
         $models[$alias] = @{
             Provider = $model.provider; Model = $model.model; Effort = $model.effort
@@ -88,7 +91,7 @@ function Start-ReviewStep([hashtable]$Spec) {
             $step.Process.StandardOutput.BaseStream.CopyToAsync($step.StdoutFile)
             $step.Process.StandardError.BaseStream.CopyToAsync($step.StderrFile)
         ))
-        $bytes = $script:ReviewUtf8.GetBytes($Spec.Prompt)
+        $bytes = $script:ReviewUtf8.GetBytes((Get-ReviewProviderInput $Spec.Provider $Spec.Prompt))
         $stdin = $step.Process.StandardInput.BaseStream
         try {
             $stdin.Write($bytes, 0, $bytes.Length)
@@ -198,6 +201,7 @@ try {
         $executable = switch -CaseSensitive ($provider) {
             'codex' { Get-CodexExecutable }
             'claude' { Get-ClaudeExecutable }
+            'agy' { Get-AgyExecutable }
             default { throw "Unsupported provider. Provider=$provider" }
         }
         if (!$executable -or !(Test-Path -LiteralPath $executable -PathType Leaf)) {

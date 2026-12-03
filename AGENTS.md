@@ -6,7 +6,7 @@ This repository contains the feature-review skill that implements or reviews cha
 - [Invoke-FeatureReview.ps1](Invoke-FeatureReview.ps1) launches the PowerShell pipeline in the target workspace.
 - [scripts/Invoke-ReviewPipeline.ps1](scripts/Invoke-ReviewPipeline.ps1) runs the provider CLIs and records evidence.
 - [scripts/FeatureReviewPrompts.psd1](scripts/FeatureReviewPrompts.psd1) defines the prompts and schemas.
-- [models.yaml](models.yaml) maps workflow aliases to providers, models, and effort settings.
+- [models.yaml](models.yaml) maps workflow aliases to providers (`codex`, `claude`, or `agy` for reviewers), models, and effort settings.
 - [prices.json](prices.json) holds the API price snapshot the run report uses to estimate costs the provider does not record.
 - [scripts/](scripts/) contains the provider helpers and run reporting and monitoring commands.
 - [docs/](docs/) contains design notes.

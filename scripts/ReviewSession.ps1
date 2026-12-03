@@ -30,6 +30,39 @@ function Get-ClaudeExecutable {
     if (Test-Path -LiteralPath $local -PathType Leaf) { return $local }
 }
 
+# Antigravity CLI runs Gemini models.
+function Get-AgyExecutable {
+    if ($env:AGY_BIN_PATH) { return $env:AGY_BIN_PATH }
+    $found = Find-ProviderApplication 'agy'
+    if ($found) { return $found }
+    if (!$IsWindows) { return }
+    # Where the script installer and winget put it. Without symlink rights, winget leaves it in
+    # its package folder.
+    foreach ($candidate in @((Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'),
+        (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\agy.exe'))) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    }
+    $packages = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+    Get-ChildItem -LiteralPath $packages -Directory -Filter 'Google.AntigravityCLI_*' -ErrorAction SilentlyContinue |
+        ForEach-Object { Join-Path $_.FullName 'agy.exe' } |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+}
+
+# Reviewer permissions for agy. The file-writing tool, MCP tools, and web access are denied.
+# Commands run in auto mode, so the read-only prompt is what keeps them from writing.
+$script:AgyReviewerSettings = ConvertTo-Json -Compress -Depth 5 -InputObject @{
+    permissions = @{ deny = @('write_file(*)', 'mcp(*)', 'read_url(*)', 'execute_url(*)') }
+}
+
+# Each provider reads the prompt from UTF-8 stdin. agy reads it as one stream-json message.
+function Get-ReviewProviderInput([string]$Provider, [string]$Prompt) {
+    if ($Provider -ceq 'agy') {
+        $message = ConvertTo-Json -Compress -Depth 5 -InputObject @{ event = 'user'; message = @{ content = $Prompt } }
+        return $message + "`n"
+    }
+    $Prompt
+}
+
 # ArgumentList passes each argument intact on every platform; .NET quotes it for Windows.
 # The prompt goes over UTF-8 stdin, so its text cannot become command arguments.
 function New-ReviewProviderProcessInfo([string]$Provider, [string]$Executable, [string[]]$Arguments,
@@ -111,6 +144,16 @@ function Get-ReviewProviderArguments {
         if (!$WriteAccess) { $arguments += @('--tools', 'Read,Grep,Glob,Bash') }
         return $arguments
     }
+    if ($Provider -ceq 'agy') {
+        if ($WriteAccess) { throw 'The agy provider runs reviewers only.' }
+        # Print mode runs in auto mode. Where Windows supports it, the terminal sandbox blocks
+        # network access and writes to .git for commands.
+        $arguments = @('--input-format', 'stream-json', '--output-format', 'stream-json',
+            '--model', $Model, '--effort', $Effort, '--json-schema', $SchemaPath,
+            '--disable-slash-commands', '--sandbox', '--settings', $script:AgyReviewerSettings)
+        if ($SessionId -ne [guid]::Empty) { $arguments += @('--conversation', $SessionId.ToString()) }
+        return $arguments
+    }
     throw "Unsupported provider. Provider=$Provider"
 }
 
@@ -176,6 +219,28 @@ function ConvertFrom-ReviewProviderTurn([string]$Provider, [string]$Response, [g
         $tokens.Remove('uncachedInput')
         $result = $replies[-1].structured_output
         $cost = $replies[-1].total_cost_usd
+    } elseif ($Provider -ceq 'agy') {
+        $reply = foreach ($line in $Response -split '\r?\n') {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $event = ConvertFrom-Json -InputObject $line
+            if ($event.event -ceq 'result') { $event.result }
+        }
+        if (@($reply).Count -ne 1 -or $reply.status -cne 'SUCCESS' -or
+            ![guid]::TryParseExact($reply.conversation_id, 'D', [ref]$actualId)) {
+            throw 'agy did not return a completed turn with a session ID.'
+        }
+        $result = $reply.structured_output
+        # Usage is the conversation's total so far. input_tokens excludes cache reads, and
+        # output_tokens includes thinking. Gemini's implicit caching has no cache writes.
+        $usage = $reply.usage
+        $tokens = @{
+            input = $(if ($null -ne $usage.input_tokens -and $null -ne $usage.cache_read_tokens) {
+                $usage.input_tokens + $usage.cache_read_tokens })
+            cacheRead = $usage.cache_read_tokens
+            cacheWrite = 0
+            output = $usage.output_tokens
+            cacheReadOutput = $null
+        }
     } else {
         throw "Unsupported provider. Provider=$Provider"
     }

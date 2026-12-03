@@ -10,7 +10,7 @@ Use [Invoke-FeatureReview.ps1](Invoke-FeatureReview.ps1) to run the pipeline in 
 ## Run in the current project
 
 1. Resolve the actual workspace from the user's explicit path or the attached/current project. Find its root: the Plastic workspace root containing `.plastic`, or the git repository's top level. If the chat is projectless and there is no clear target, ask for the workspace path. Never reuse a past project's path merely because it appears in chat history.
-2. The agents run in the workspace root and load its instructions natively: Codex reads `AGENTS.md`, and Claude reads `CLAUDE.md` or `.claude/CLAUDE.md`. Report it if the workspace lacks the instruction file one of them needs.
+2. The agents run in the workspace root and load its instructions natively: Codex reads `AGENTS.md`, Claude reads `CLAUDE.md` or `.claude/CLAUDE.md`, and agy reads `AGENTS.md` or `GEMINI.md`. Report it if the workspace lacks the instruction file one of them needs.
 3. For implementation and review, run the command below with the user's feature or finding. Use `-ReviewPending` only for a request to review existing changes, optionally with a feature brief. Preserve unrelated uncommitted changes. Do not commit, check in, stash, shelve, or switch branches. Launch another implementation pass based on the review results only when the user or a calling skill asks for one, and then use continue mode below.
 
    ```bash
@@ -18,9 +18,9 @@ Use [Invoke-FeatureReview.ps1](Invoke-FeatureReview.ps1) to run the pipeline in 
      -Workspace '<workspace root>' -Feature '<feature request>'
    ```
 
-   `<skill dir>` is this skill's base directory. The scripts need PowerShell 7.3 or later (`pwsh`) and run on Windows, macOS, and Linux. The examples use a POSIX shell. Use single quotes around values and keep multiline values inside them. Before the first agent runs, the runner checks that the provider CLIs for this mode are available. Install the required CLI or set `CODEX_BIN_PATH` or `CLAUDE_BIN_PATH` to its executable. Keep [models.yaml](models.yaml) in JSON syntax so PowerShell can read it directly.
+   `<skill dir>` is this skill's base directory. The scripts need PowerShell 7.3 or later (`pwsh`) and run on Windows, macOS, and Linux. The examples use a POSIX shell. Use single quotes around values and keep multiline values inside them. Before the first agent runs, the runner checks that the provider CLIs for this mode are available. Install the required CLI or set `CODEX_BIN_PATH`, `CLAUDE_BIN_PATH`, or `AGY_BIN_PATH` to its executable. Keep [models.yaml](models.yaml) in JSON syntax so PowerShell can read it directly.
 
-   The runner detects the version control system. Plastic takes precedence when a workspace also contains a `.git` folder. Reviewers review the uncommitted changes. Either reviewer can use Codex or Claude. In a git repository, use `-Base <revision>` when the user asks to include the branch's commits since that revision.
+   The runner detects the version control system. Plastic takes precedence when a workspace also contains a `.git` folder. Reviewers review the uncommitted changes. Either reviewer can use Codex, Claude, or Gemini through Antigravity CLI (provider `agy`). The implementer uses Codex or Claude. An agy reviewer runs in agy's auto mode inside its terminal sandbox. agy denies its file-writing tool, MCP tools, and web access. Commands are not restricted. In a git repository, use `-Base <revision>` when the user asks to include the branch's commits since that revision.
 
    The caller can set `FEATURE_REVIEW_IMPLEMENTER_PERMISSIONS=full-access` in the launcher's environment for each round that needs it. This gives the Codex implementer `danger-full-access` with approvals disabled, or the Claude implementer `bypassPermissions`. The setting applies only to the implementer. The default is `workspace-write` for Codex and `acceptEdits` for Claude.
 
@@ -94,7 +94,7 @@ Run [Get-ReviewRunReport.ps1](scripts/Get-ReviewRunReport.ps1) with `-Transcript
 The report prices every step. `CostBasis` says how:
 
 - `recorded`: the provider recorded the cost. `EstimatedUsd` equals `RecordedUsd`.
-- `estimated`: the report multiplied the step's tokens by the model's rates in [prices.json](prices.json). Cache writes without a lifetime use the short-lifetime rate. Codex reports no cache writes, so they count as zero.
+- `estimated`: the report multiplied the step's tokens by the model's rates in [prices.json](prices.json). Cache writes without a lifetime use the short-lifetime rate. Codex and agy report no cache writes, so they count as zero.
 - `unpriced`: the model has no rates in `prices.json`.
 - `incomplete`: a token counter is missing, or the tokens are a session total that includes earlier turns.
 

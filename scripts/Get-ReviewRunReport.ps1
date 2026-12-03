@@ -124,7 +124,7 @@ $steps = @(foreach ($node in $completedNodes) {
     }
 })
 
-# Codex reports session-to-date tokens on resume, and Claude reports session-to-date cost.
+# Codex and agy report session-to-date tokens on resume, and Claude reports session-to-date cost.
 # Subtract the session's earlier turns so each resumed step shows its own usage.
 $problems = [Collections.Generic.List[string]]::new()
 if ($truncated) { $problems.Add('The final transcript record is incomplete. The report uses the complete records.') }
@@ -149,7 +149,7 @@ foreach ($origin in @('a', 'b')) {
     if ($repeated.Count) { $problems.Add("cross_check_$peer assessed these findings more than once, so they are not_assessed: $($repeated -join ', ').") }
 }
 function Set-ResumedTurnUsage($Step, $PriorTokens, $PriorUsd, [string]$PriorLabel) {
-    if ($Step.Provider -eq 'codex') {
+    if ($Step.Provider -in @('codex', 'agy')) {
         $turn = if ($PriorTokens) { Get-UsageDelta $Step.Tokens $PriorTokens }
         $below = $PriorTokens -and $Step.Tokens -and @($script:TokenFields | Where-Object {
             $null -ne $Step.Tokens.$_ -and $null -ne $PriorTokens.$_ -and $Step.Tokens.$_ -lt $PriorTokens.$_
