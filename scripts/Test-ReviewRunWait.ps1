@@ -151,6 +151,19 @@ try {
             $checkB = $steps | Where-Object Step -eq 'cross_check_b'
             Assert-True ($reviewA.Tokens.Output -eq 4 -and $checkA.Tokens.Output -eq 2 -and
                 $reviewB.RecordedUsd -eq 0.10 -and $checkB.RecordedUsd -eq 0.05) 'Resumed reviewer usage includes earlier turns.'
+            $priceFile = Join-Path $evidence 'prices.json'
+            @{ AsOf = 'fixture'; Models = @{ 'fixture-a' = @{
+                UncachedInput = 10000; CachedInput = 5000; InputCacheWrites = 20000; InputCacheWritesLong = 40000; Output = 100000
+            } } } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $priceFile -Encoding UTF8
+            $priced = & $getReport -Transcript $run.Transcript -Workspace $workspace -PriceFile $priceFile | ConvertFrom-Json
+            $pricedSteps = @{}
+            foreach ($step in $priced.Steps) { $pricedSteps[$step.Step] = $step }
+            Assert-True ($pricedSteps.review_a.CostBasis -ceq 'estimated' -and $pricedSteps.review_a.EstimatedUsd -eq 0.65 -and
+                $pricedSteps.cross_check_a.EstimatedUsd -eq 0.45 -and $pricedSteps.review_b.CostBasis -ceq 'recorded' -and
+                $pricedSteps.continue.CostBasis -ceq 'incomplete' -and $priced.EstimatedUsd -eq 1.25 -and
+                ($priced.UnpricedSteps -join ',') -ceq 'continue' -and $priced.PricesAsOf -ceq 'fixture') 'Codex cost estimates are wrong.'
+            $unpriced = & $getReport -Transcript $run.Transcript -Workspace $workspace -PriceFile (Join-Path $evidence 'missing.json') | ConvertFrom-Json
+            Assert-True ($unpriced.EstimatedUsd -eq 0.15 -and ($unpriced.UnpricedSteps -join ',') -ceq 'continue,review_a,cross_check_a') 'A missing price file changed recorded costs.'
         }
         $sourceTranscript = $run.Transcript
     }

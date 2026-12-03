@@ -102,6 +102,11 @@ This is a new review round after corrections. Use your earlier investigation to 
 review. Read the current diff and review the full change again, including code changed since
 the last round. Verify every finding against the current code. Report any issue that still
 applies and any new issue. Leave out resolved findings and earlier assessments.
+
+The feature request can list findings that were already triaged and left open, and fixes made
+in the last round. Do not report a listed open finding again unless the change at its location
+now makes it worse or you have evidence that was missing before. Check each listed fix against
+the current code, and report a fix that is incomplete or broke related behavior.
 '@
     CodexReviewMethod = @'
 

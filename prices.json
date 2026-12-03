@@ -1,0 +1,23 @@
+{
+  "AsOf": "2026-11-29",
+  "Sources": [
+    "https://developers.openai.com/api/docs/pricing?context-length=short",
+    "https://platform.claude.com/docs/en/about-claude/pricing"
+  ],
+  "Notes": [
+    "Standard API prices in USD per million tokens. Short-context tiers only.",
+    "InputCacheWrites is the short cache lifetime: 30 minutes for OpenAI, 5 minutes for Anthropic.",
+    "InputCacheWritesLong is the long cache lifetime: 12 hours for OpenAI, 1 hour for Anthropic.",
+    "claude-haiku-5-5 rates apply to prompts up to 100K tokens."
+  ],
+  "Models": {
+    "gpt-6.2-astra": { "UncachedInput": 8.00, "CachedInput": 0.40, "InputCacheWrites": 10.00, "InputCacheWritesLong": 20.00, "Output": 40.00 },
+    "gpt-6.2-sol": { "UncachedInput": 2.00, "CachedInput": 0.10, "InputCacheWrites": 2.50, "InputCacheWritesLong": 5.00, "Output": 10.00 },
+    "gpt-6-astra": { "UncachedInput": 10.00, "CachedInput": 1.00, "InputCacheWrites": 12.50, "InputCacheWritesLong": 25.00, "Output": 50.00 },
+    "gpt-6.1-sol": { "UncachedInput": 2.00, "CachedInput": 0.10, "InputCacheWrites": 2.50, "InputCacheWritesLong": 5.00, "Output": 10.00 },
+    "claude-fable-5-2": { "UncachedInput": 8.00, "CachedInput": 0.20, "InputCacheWrites": 10.00, "InputCacheWritesLong": 16.00, "Output": 40.00 },
+    "claude-opus-5-5": { "UncachedInput": 4.00, "CachedInput": 0.20, "InputCacheWrites": 5.00, "InputCacheWritesLong": 8.00, "Output": 20.00 },
+    "claude-sonnet-5-5": { "UncachedInput": 2.00, "CachedInput": 0.10, "InputCacheWrites": 2.50, "InputCacheWritesLong": 4.00, "Output": 10.00 },
+    "claude-haiku-5-5": { "UncachedInput": 0.10, "CachedInput": 0.01, "InputCacheWrites": 0.125, "InputCacheWritesLong": 0.20, "Output": 0.50 }
+  }
+}

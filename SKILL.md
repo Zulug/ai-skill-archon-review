@@ -77,7 +77,7 @@ Run [Get-ReviewRunReport.ps1](scripts/Get-ReviewRunReport.ps1) with `-Transcript
 - **Implementer.** When the run implemented changes or continued an implementation (`Implementer.Step` is `implement` or `continue`), start with `Implementer.Status`. If it is `blocked`, the implementer found the request or corrections too unclear to implement and the reviews were skipped: give its `Summary`, any files it says it changed, and its `Questions` for the user to answer by rerunning with a clearer feature description or corrections, then stop the protocol there. Otherwise give its `Summary` briefly, then its `Assumptions` and `Questions` as points for the user's own code review.
 
 - **Timeline.** Give wall time, then one row per agent step with provider, response time including tool work, and a short account of what it returned or confirmed. Note overlap for parallel reviews and cross-checks. Include a skipped or failed step only when it helps explain the run.
-- **Budget.** Show token usage by step and in total. Use `UncachedInput`, `CachedInput` (cache reads), `InputCacheWrites`, and `Output`. When the user asks for detailed spend, show one table row per model run and combine `UncachedInput` and `InputCacheWrites` in an **Uncached + writes** column. Show cache reads and output in their own columns. Mark a count as `not reported` if any counter it needs is missing. Use provider-recorded spend when available. Estimate missing Codex costs with the rates below and label partial totals. Use `UsageNote` to explain derived per-turn figures and any overlap. A cross-check runs even when the peer reported no findings.
+- **Budget.** Show token usage by step and in total. Use `UncachedInput`, `CachedInput` (cache reads), `InputCacheWrites`, and `Output`. When the user asks for detailed spend, show one table row per model run and combine `UncachedInput` and `InputCacheWrites` in an **Uncached + writes** column. Show cache reads and output in their own columns. Mark a count as `not reported` if any counter it needs is missing. Report each step's cost from `EstimatedUsd` and `CostBasis` as described in [Costs](#costs). Use `UsageNote` to explain derived per-turn figures and any overlap. A cross-check runs even when the peer reported no findings.
 - **Findings.** [FeatureReviewPrompts.psd1](scripts/FeatureReviewPrompts.psd1) defines the priority scale. Guideline violations are P1. Triage every finding by the peer's `Verdict`. Merge genuine duplicates across reviewers, keep source finding IDs, and present the location, impact, and proposed fix succinctly.
   - **Agreed:** `confirmed`. Preserve priority disagreements between `ProposedPriority` and `PeerPriority`.
   - **Needs a decision:** `disputed` or `needs_evidence`. Give both sides' reasoning; do not dismiss a finding on your own.
@@ -87,17 +87,15 @@ Run [Get-ReviewRunReport.ps1](scripts/Get-ReviewRunReport.ps1) with `-Transcript
 - **Ask the implementer.** When the implementer's status is `implemented`, give `Implementer.ResumeCommand` in a code block tagged with `Implementer.ResumeShell` (`powershell` on Windows, `bash` elsewhere) so the user can ask the implementer about its decisions during their code review. The command reopens the implementer's own session read-only. Do not run it yourself. Mention that its answers are its recollection of the work, and that it should re-read files changed since the run. If `ResumeCommand` is empty, give `Implementer.Note` instead.
 - End with what is left uncommitted for the user to commit or check in, and any material verification limitation. Keep transcripts and raw tool outputs out of the user-facing protocol.
 
-## Estimate Codex cost
+## Costs
 
-Use this snapshot of Standard short-context API prices from November 29, 2026. Rates are in USD per million tokens. [OpenAI API pricing](https://developers.openai.com/api/docs/pricing?context-length=short)
+The report prices every step. `CostBasis` says how:
 
-| Model | Uncached input | Cache read | 30m cache write | 12h cache write | Output |
-|---|---:|---:|---:|---:|---:|
-| `gpt-6.2-astra` | 8.00 | 0.40 | 10.00 | 20.00 | 40.00 |
-| `gpt-6.2-sol` | 2.00 | 0.10 | 2.50 | 5.00 | 10.00 |
-| `gpt-6-astra` | 10.00 | 1.00 | 12.50 | 25.00 | 50.00 |
-| `gpt-6.1-sol` | 2.00 | 0.10 | 2.50 | 5.00 | 10.00 |
+- `recorded`: the provider recorded the cost. `EstimatedUsd` equals `RecordedUsd`.
+- `estimated`: the report multiplied the step's tokens by the model's rates in [prices.json](prices.json). Cache writes without a lifetime use the short-lifetime rate. Codex reports no cache writes, so they count as zero.
+- `unpriced`: the model has no rates in `prices.json`.
+- `incomplete`: a token counter is missing, or the tokens are a session total that includes earlier turns.
 
-For each Codex step with no `RecordedUsd`, use the row for its `Model` and the per-step token counts from the report. Price `UncachedInput` and `InputCacheWrites` at their respective rates. Multiply each token count by its rate, add the products, and divide by 1,000,000. If positive cache writes have no lifetime breakdown, apply the 30m rate and state that assumption. A reported zero write count contributes zero. Codex can emit zero when the underlying response omits the write count.
+The run's `EstimatedUsd` adds the recorded and estimated step costs. Label it **estimated API cost** when any step is estimated. When `UnpricedSteps` is not empty, call the total partial and name those steps. `PricesAsOf` is the date of the price snapshot. Codex runs on a ChatGPT plan bill the plan, not these rates, so the estimate shows the equivalent API cost.
 
-Label the result **estimated API cost**. For a combined total, add each step's recorded cost where available and its estimate otherwise. Label the combined total as an estimate when it includes one. If the model has no rate in the table, a token counter is missing, or `UsageNote` indicates that usage includes earlier turns, report the available subtotal as partial and explain the gap.
+Update `prices.json` when providers change prices or `models.yaml` adds a model. Keep the source links and the date in the file.

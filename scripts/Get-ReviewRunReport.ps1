@@ -4,7 +4,9 @@ param(
     [Parameter(Mandatory)][string]$Transcript,
     # Use the workspace the run started in.
     [string]$Workspace = (Get-Location).Path,
-    [switch]$IncludeContinuation
+    [switch]$IncludeContinuation,
+    # Rates for steps whose provider records no cost. USD per million tokens, keyed by model.
+    [string]$PriceFile = (Join-Path $PSScriptRoot '../prices.json')
 )
 
 $ErrorActionPreference = 'Stop'
@@ -114,6 +116,8 @@ $steps = @(foreach ($node in $completedNodes) {
         DurationSeconds = $(if ($null -ne $node.duration_ms) { [math]::Round($node.duration_ms / 1000, 3) })
         Tokens = Read-TokenUsage $node.tokens
         RecordedUsd = $node.cost_usd
+        EstimatedUsd = $null
+        CostBasis = $null
         FindingsCount = $(if ($outputs[$node.step] -and $expected[$node.step] -eq 'findings') { @($outputs[$node.step].findings).Count })
         AssessmentsCount = $(if ($outputs[$node.step] -and $expected[$node.step] -eq 'assessments') { @($outputs[$node.step].assessments).Count })
         UsageNote = $null
@@ -182,6 +186,42 @@ foreach ($step in $steps) {
     } elseif ($step.Step -like 'review_*' -and ($node.prior_tokens -or $null -ne $node.prior_cost_usd)) {
         Set-ResumedTurnUsage $step (Read-TokenUsage $node.prior_tokens) $node.prior_cost_usd 'the earlier reviewer turns'
     }
+}
+
+# Each step's cost is the provider's record when there is one, and an estimate from the price
+# file otherwise. Cache writes without a lifetime use the short-lifetime rate. A step whose
+# tokens still include earlier turns, or that lacks a counter, has no estimate.
+$prices = if ($PriceFile -and (Test-Path -LiteralPath $PriceFile -PathType Leaf)) {
+    Get-Content -LiteralPath $PriceFile -Raw -Encoding UTF8 | ConvertFrom-Json
+}
+foreach ($step in $steps) {
+    if ($null -ne $step.RecordedUsd) {
+        $step.EstimatedUsd = [decimal]$step.RecordedUsd
+        $step.CostBasis = 'recorded'
+        continue
+    }
+    $rate = if ($prices -and $step.Model) { $prices.Models.($step.Model) }
+    $tokens = $step.Tokens
+    $writes = if ($null -ne $tokens.InputCacheWrites) { $tokens.InputCacheWrites } elseif ($step.Provider -eq 'codex') { 0 }
+    if (!$rate) {
+        $step.CostBasis = 'unpriced'
+    } elseif (!$tokens -or $null -eq $tokens.UncachedInput -or $null -eq $tokens.CachedInput -or
+        $null -eq $tokens.Output -or $null -eq $writes -or $step.UsageNote -like 'Tokens are the session total*') {
+        $step.CostBasis = 'incomplete'
+    } else {
+        $usd = ([decimal]$tokens.UncachedInput * [decimal]$rate.UncachedInput +
+            [decimal]$tokens.CachedInput * [decimal]$rate.CachedInput +
+            [decimal]$writes * [decimal]$rate.InputCacheWrites +
+            [decimal]$tokens.Output * [decimal]$rate.Output) / 1000000
+        $step.EstimatedUsd = [math]::Round($usd, 6)
+        $step.CostBasis = 'estimated'
+    }
+}
+$estimates = @($steps | ForEach-Object EstimatedUsd | Where-Object { $null -ne $_ })
+$estimatedUsd = if ($estimates.Count) {
+    $totalEstimate = [decimal]0
+    foreach ($estimate in $estimates) { $totalEstimate += [decimal]$estimate }
+    $totalEstimate
 }
 
 $tokenTotals = [ordered]@{}
@@ -278,6 +318,10 @@ $report = [ordered]@{
     Tokens = $tokenTotals
     RecordedUsd = $recordedUsd
     MissingCostSteps = @($steps | Where-Object { $null -eq $_.RecordedUsd } | ForEach-Object Step)
+    # Recorded costs plus estimates for the other steps. UnpricedSteps lists steps in neither.
+    EstimatedUsd = $estimatedUsd
+    UnpricedSteps = @($steps | Where-Object { $null -eq $_.EstimatedUsd } | ForEach-Object Step)
+    PricesAsOf = $(if ($prices) { $prices.AsOf })
     MissingTokenSteps = $missingTokenSteps
     MissingReviewOutputs = $missingOutputs
     Problems = @($problems)

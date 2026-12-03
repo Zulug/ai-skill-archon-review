@@ -20,6 +20,7 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 * input: workspace, request, and optional run ID
    * implement: the feature or brief
    * continue: the previous run ID, the corrections, and the open findings from earlier runs
+   * the request can list findings that are already triaged or fixed. Correction-round reviewers do not report a listed triaged finding again unless the change at its location makes it worse or new evidence appears, and they check each listed fix
    * review only: optional feature brief
    * [ID] `FEATURE_REVIEW_IMPLEMENTER_PERMISSIONS=full-access` gives the implementer full access for implementation and correction rounds
 * output: one result
@@ -79,6 +80,7 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 * returns the implementer's answer, findings with verdicts, missing outputs, and problems
 * priority of a finding: the median of its votes, ranked P0 > P1 > P2 > P3 > dispute = needs_evidence; with an even count, the lower middle vote
 * [D] steps, timings, token usage, costs, resume command
+* [D] each step's cost: the provider's record, or an estimate from `prices.json` (USD per million tokens by model) when the provider records none
 
 ### [6] [D] Get-ReviewRunStatus.ps1 - pwsh script
 
@@ -98,6 +100,8 @@ Each run writes to `$HOME/.feature-review/runs/<run ID>/`.
 | `<step>/schema.json` | [ID] | Codex reads the output schema from a file. |
 | `<step>/stdout.jsonl` | Flow | The step's result is parsed from it. |
 | `<step>/prompt.txt`, `<step>/stderr.log` | [D] | Diagnosis only. |
+
+The price snapshot `prices.json` lives in the skill, not in the run records. Update it when prices change or `models.yaml` adds a model.
 
 Disk writes cost almost nothing. The cost is in agents reading and reporting them, so release skips reading and reporting the [D] records.
 
