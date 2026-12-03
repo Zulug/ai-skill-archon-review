@@ -51,6 +51,7 @@ function New-ReviewProviderProcessInfo([string]$Provider, [string]$Executable, [
         $info.EnvironmentVariables.Remove('CLAUDECODE')
         # Keep the Claude prompt prefix consistent across fresh and resumed turns.
         $info.EnvironmentVariables['ENABLE_CLAUDEAI_MCP_SERVERS'] = 'false'
+        $info.EnvironmentVariables['CLAUDE_CODE_DISABLE_BACKGROUND_TASKS'] = '1'
     }
     $info
 }
@@ -138,30 +139,43 @@ function ConvertFrom-ReviewProviderTurn([string]$Provider, [string]$Response, [g
             cacheReadOutput = $usage.cached_output_tokens
         }
     } elseif ($Provider -ceq 'claude') {
-        $reply = foreach ($line in $Response -split '\r?\n') {
+        $replies = @(foreach ($line in $Response -split '\r?\n') {
             if ([string]::IsNullOrWhiteSpace($line)) { continue }
             $event = ConvertFrom-Json -InputObject $line
             if ($event.type -ceq 'result') { $event }
-        }
-        if (@($reply).Count -ne 1 -or $reply.is_error -or $reply.subtype -cne 'success' -or
-            ![guid]::TryParseExact($reply.session_id, 'D', [ref]$actualId)) {
+        })
+        if (!$replies.Count -or ![guid]::TryParseExact($replies[0].session_id, 'D', [ref]$actualId)) {
             throw 'Claude did not return a completed turn with a session ID.'
         }
-        $result = $reply.structured_output
-        $usage = $reply.usage
-        $inputTotal = $null
-        if ($null -ne $usage.input_tokens -and $null -ne $usage.cache_read_input_tokens -and
-            $null -ne $usage.cache_creation_input_tokens) {
-            $inputTotal = $usage.input_tokens + $usage.cache_read_input_tokens + $usage.cache_creation_input_tokens
+
+        # Usage is per result. Cost is cumulative.
+        $usageFields = @{
+            uncachedInput = 'input_tokens'
+            cacheRead = 'cache_read_input_tokens'
+            cacheWrite = 'cache_creation_input_tokens'
+            output = 'output_tokens'
+            cacheReadOutput = 'cache_read_output_tokens'
         }
-        $tokens = @{
-            input = $inputTotal
-            cacheRead = $usage.cache_read_input_tokens
-            cacheWrite = $usage.cache_creation_input_tokens
-            output = $usage.output_tokens
-            cacheReadOutput = $usage.cache_read_output_tokens
+        $tokens = @{}
+        foreach ($field in $usageFields.Keys) { $tokens[$field] = 0L }
+        foreach ($reply in $replies) {
+            $replyId = [guid]::Empty
+            if ($reply.is_error -or $reply.subtype -cne 'success' -or
+                ![guid]::TryParseExact($reply.session_id, 'D', [ref]$replyId) -or $replyId -ne $actualId) {
+                throw 'Claude did not return a completed turn with a session ID.'
+            }
+            foreach ($field in $usageFields.Keys) {
+                $count = $reply.usage.($usageFields[$field])
+                if ($null -eq $count) { $tokens[$field] = $null }
+                elseif ($null -ne $tokens[$field]) { $tokens[$field] += $count }
+            }
         }
-        $cost = $reply.total_cost_usd
+        $tokens.input = if ($null -ne $tokens.uncachedInput -and $null -ne $tokens.cacheRead -and $null -ne $tokens.cacheWrite) {
+            $tokens.uncachedInput + $tokens.cacheRead + $tokens.cacheWrite
+        }
+        $tokens.Remove('uncachedInput')
+        $result = $replies[-1].structured_output
+        $cost = $replies[-1].total_cost_usd
     } else {
         throw "Unsupported provider. Provider=$Provider"
     }

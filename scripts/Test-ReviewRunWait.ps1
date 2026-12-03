@@ -4,6 +4,7 @@ param()
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ReviewRun.ps1')
+. (Join-Path $PSScriptRoot 'ReviewSession.ps1')
 $watch = Join-Path $PSScriptRoot 'Watch-ReviewRun.ps1'
 $getStatus = Join-Path $PSScriptRoot 'Get-ReviewRunStatus.ps1'
 $getReport = Join-Path $PSScriptRoot 'Get-ReviewRunReport.ps1'
@@ -38,12 +39,55 @@ $outputs = @{
     implement = @{ status = 'implemented'; summary = 'Fixture implemented'; assumptions = @(); questions = @() }
     review_a = @{ findings = @(@{ id = 'A1'; priority = 'P2'; location = 'fixture.ps1:1'; evidence = 'Fixture evidence'
             impact = 'Fixture impact'; proposed_fix = 'Fixture fix' }) }
-    review_b = @{ findings = @() }
     cross_check_a = @{ assessments = @() }
     cross_check_b = @{ assessments = @(@{ peer_id = 'A1'; verdict = 'confirmed'; priority = 'P1'; rationale = 'Fixture rationale' }) }
 }
 
 try {
+    $claudeSession = [guid]::NewGuid().ToString()
+    $firstResult = @{
+        type = 'result'; subtype = 'success'; is_error = $false; session_id = $claudeSession
+        structured_output = @{ findings = @(); assessments = @() }
+        total_cost_usd = 0.2401
+        usage = @{ input_tokens = 10; cache_read_input_tokens = 20; cache_creation_input_tokens = 0
+            output_tokens = 40; cache_read_output_tokens = 50 }
+    }
+    $lastResult = $firstResult.Clone()
+    $lastResult.structured_output = @{ findings = @(@{ id = 'B1'; priority = 'P2'; location = 'fixture.ps1:2'
+                evidence = 'Claude evidence'; impact = 'Fixture impact'; proposed_fix = 'Fixture fix' }); assessments = @() }
+    $lastResult.total_cost_usd = 0.2919
+    $lastResult.usage = @{ input_tokens = 1; cache_read_input_tokens = 2; cache_creation_input_tokens = 3
+        output_tokens = 4; cache_read_output_tokens = 5 }
+    $firstLine = ConvertTo-Json -InputObject $firstResult -Depth 6 -Compress
+    $lastLine = ConvertTo-Json -InputObject $lastResult -Depth 6 -Compress
+    $single = ConvertFrom-ReviewProviderTurn 'claude' $firstLine $claudeSession
+    Assert-True ($single.SessionId -ceq $claudeSession -and $single.CostUsd -eq 0.2401 -and
+        $single.Result.findings.Count -eq 0 -and $single.Tokens.input -eq 30 -and $single.Tokens.cacheRead -eq 20 -and
+        $single.Tokens.cacheWrite -eq 0 -and $single.Tokens.output -eq 40 -and $single.Tokens.cacheReadOutput -eq 50) 'Single Claude result changed.'
+    $claudeTurn = ConvertFrom-ReviewProviderTurn 'claude' "$firstLine`n$lastLine" ([guid]::Empty)
+    Assert-True ($claudeTurn.SessionId -ceq $claudeSession -and $claudeTurn.CostUsd -eq 0.2919 -and
+        $claudeTurn.Result.findings[0].id -ceq 'B1' -and $claudeTurn.Tokens.input -eq 36 -and
+        $claudeTurn.Tokens.cacheRead -eq 22 -and $claudeTurn.Tokens.cacheWrite -eq 3 -and
+        $claudeTurn.Tokens.output -eq 44 -and $claudeTurn.Tokens.cacheReadOutput -eq 55) 'Repeated Claude results lost output, cost, or tokens.'
+
+    $firstResult.usage.Remove('cache_read_output_tokens')
+    $lastResult.usage.Remove('cache_read_input_tokens')
+    $firstMissingLine = ConvertTo-Json -InputObject $firstResult -Depth 6 -Compress
+    $lastMissingLine = ConvertTo-Json -InputObject $lastResult -Depth 6 -Compress
+    $missing = ConvertFrom-ReviewProviderTurn 'claude' "$firstMissingLine`n$lastMissingLine" $claudeSession
+    Assert-True ($null -eq $missing.Tokens.input -and $null -eq $missing.Tokens.cacheRead -and
+        $null -eq $missing.Tokens.cacheReadOutput -and $missing.Tokens.cacheWrite -eq 3 -and
+        $missing.Tokens.output -eq 44) 'Missing Claude counters changed unrelated totals or were treated as zero.'
+
+    foreach ($override in @(@{ session_id = [guid]::NewGuid().ToString() }, @{ session_id = 'invalid' },
+            @{ is_error = $true }, @{ subtype = 'error_during_execution' })) {
+        $invalid = $lastResult.Clone()
+        foreach ($field in $override.Keys) { $invalid[$field] = $override[$field] }
+        $invalidLine = ConvertTo-Json -InputObject $invalid -Depth 6 -Compress
+        $parseError = try { ConvertFrom-ReviewProviderTurn 'claude' "$firstLine`n$invalidLine" $claudeSession } catch { $_.Exception.Message }
+        Assert-True ($parseError -ceq 'Claude did not return a completed turn with a session ID.') "Claude accepted an invalid second result: $invalidLine"
+    }
+
     $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
     $attach = @{ RunId = $run.RunId; EvidenceRoot = $evidence }
     Assert-True ($null -eq (& $watch @attach -TimeoutSeconds 1)) 'An attach before launch should time out silently.'
@@ -63,7 +107,17 @@ try {
         Assert-True ($status.State -ceq 'running' -and !$status.Event) 'An active launch without a transcript appeared terminal.'
         Write-ReviewRunStart $run $launch 'fixture guide'
         foreach ($stage in $timeline) {
-            foreach ($step in $stage.Done) { Write-ReviewRunRecord $run 'node_complete' @{ step = $step; output = $outputs[$step] } }
+            foreach ($step in $stage.Done) {
+                if ($step -eq 'review_b') {
+                    Write-ReviewRunRecord $run 'node_complete' @{
+                        step = $step; output = $claudeTurn.Result; session_id = $claudeTurn.SessionId
+                        tokens = $claudeTurn.Tokens; cost_usd = $claudeTurn.CostUsd
+                        execution = @{ binding = @{ provider = 'claude'; model = @{ requested = 'fixture-b' } } }
+                    }
+                } else {
+                    Write-ReviewRunRecord $run 'node_complete' @{ step = $step; output = $outputs[$step] }
+                }
+            }
             foreach ($step in $stage.Start) { Write-ReviewRunRecord $run 'node_start' @{ step = $step } }
             if ($stage.At -eq 75) {
                 $status = & $getStatus @attach | ConvertFrom-Json
@@ -85,9 +139,13 @@ try {
 
     $eventLine = Receive-Job $jobs[0] -Wait
     $report = Assert-Event $run $eventLine 'findings_ready'
-    Assert-True ($report.Completed -and !$report.MissingReviewOutputs.Count -and $report.Findings.Count -eq 1 -and
+    Assert-True ($report.Completed -and !$report.MissingReviewOutputs.Count -and $report.Findings.Count -eq 2 -and
         $report.Findings[0].ProposedPriority -ceq 'P2' -and $report.Findings[0].PeerPriority -ceq 'P1' -and
         $report.Findings[0].Verdict -ceq 'confirmed') 'The completion report lost the cross-checked finding.'
+    $claudeStep = $report.Steps | Where-Object Step -eq 'review_b'
+    Assert-True ($report.Findings[1].Origin -ceq 'review_b' -and $report.Findings[1].Id -ceq 'B1' -and
+        $claudeStep.RecordedUsd -eq 0.2919 -and $claudeStep.Tokens.Output -eq 44 -and
+        $report.EstimatedUsd -eq 0.2919) 'The completion report lost the Claude finding, cumulative cost, or summed usage.'
     Assert-True ((Receive-Job $jobs[1] -Wait) -ceq $eventLine) 'Concurrent watchers delivered different events.'
     Assert-True ((& $watch @attach -TimeoutSeconds 1) -ceq $eventLine) 'A bounded reconnect did not replay the same event.'
     $status = & $getStatus @attach | ConvertFrom-Json

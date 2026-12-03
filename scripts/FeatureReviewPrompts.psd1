@@ -138,6 +138,9 @@ Peer review (JSON):
     ReadOnly = @'
 You are a read-only reviewer. Do not create, modify, move, or delete files, even temporary files,
 and do not change version control state. Use non-interactive commands and avoid graphical diffs.
+Keep each check to about a minute at most. Do not start background or long-running commands.
+Show growth with small inputs. If a check would take longer, say in the evidence what still
+needs to be measured.
 '@
     ImplementSchema = @'
 {

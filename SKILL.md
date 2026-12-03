@@ -28,6 +28,8 @@ Use [Invoke-FeatureReview.ps1](Invoke-FeatureReview.ps1) to run the pipeline in 
 
    Implementers and reviewers look for project instructions at the workspace root and along the paths of files in scope. They narrow code searches to relevant folders. Implementers keep edits within the request. Reviewers cover the full change and require concrete evidence for each finding, including guideline violations and stray edits.
 
+   Reviewers and cross-checkers avoid background or long-running commands. If a check would take longer, they say in the evidence what still needs to be measured. All Claude steps disable background tasks, including auto-backgrounding of timed-out Bash commands.
+
    **Continue mode.** To have the implementer of an earlier run apply corrections, such as the findings it should fix, and then review the result, pass that run's transcript:
 
    ```bash

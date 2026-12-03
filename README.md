@@ -66,6 +66,9 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 * if the implementer returns `blocked`, stops; no reviews
 * `review_a` and `review_b` in parallel, read-only. Each starts fresh on the first review and resumes its own session on correction rounds. Each checks the full current change.
 * `cross_check_a` and `cross_check_b` in parallel: each resumes its own reviewer session with the peer's findings and gives a verdict (`confirmed`, `disputed`, `needs_evidence`) and priority
+* Reviewers and cross-checkers avoid background or long-running commands. If a check would take longer, they say in the evidence what still needs to be measured.
+* [ID] sets `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` for every Claude step to disable background tasks, including auto-backgrounding of timed-out Bash commands in print mode.
+* [ID] accepts one or more successful Claude result events with the same valid session ID. The last event supplies structured output and cumulative cost. Token counters are summed across results and remain unreported if any required counter is missing. An error, non-success subtype, or invalid or mismatched session ID fails the step.
 * [ID] records `workflow_complete`
 
 ### [4] [ID] Watch-ReviewRun.ps1 - pwsh script (waiter)
