@@ -10,7 +10,8 @@
     "InputCacheWrites is the short cache lifetime: 30 minutes for OpenAI, 5 minutes for Anthropic.",
     "InputCacheWritesLong is the long cache lifetime: 12 hours for OpenAI, 1 hour for Anthropic.",
     "claude-haiku-5-5 rates apply to prompts up to 100K tokens.",
-    "gemini-4-hydrogen uses implicit caching only, which has no write charge. Its output rate includes thinking tokens."
+    "gemini-4-hydrogen uses implicit caching only, which has no write charge. Its output rate includes thinking tokens.",
+    "agy names Gemini 4 Hydrogen by effort, such as gemini-4-hydrogen-low. Each variant has the base model's rates."
   ],
   "Models": {
     "gpt-6.2-astra": { "UncachedInput": 8.00, "CachedInput": 0.40, "InputCacheWrites": 10.00, "InputCacheWritesLong": 20.00, "Output": 40.00 },
@@ -21,6 +22,10 @@
     "claude-opus-5-5": { "UncachedInput": 4.00, "CachedInput": 0.20, "InputCacheWrites": 5.00, "InputCacheWritesLong": 8.00, "Output": 20.00 },
     "claude-sonnet-5-5": { "UncachedInput": 2.00, "CachedInput": 0.10, "InputCacheWrites": 2.50, "InputCacheWritesLong": 4.00, "Output": 10.00 },
     "claude-haiku-5-5": { "UncachedInput": 0.10, "CachedInput": 0.01, "InputCacheWrites": 0.125, "InputCacheWritesLong": 0.20, "Output": 0.50 },
-    "gemini-4-hydrogen": { "UncachedInput": 1.50, "CachedInput": 0.075, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 7.50 }
+    "gemini-4-hydrogen": { "UncachedInput": 1.50, "CachedInput": 0.075, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 7.50 },
+    "gemini-4-hydrogen-low": { "UncachedInput": 1.50, "CachedInput": 0.075, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 7.50 },
+    "gemini-4-hydrogen-medium": { "UncachedInput": 1.50, "CachedInput": 0.075, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 7.50 },
+    "gemini-4-hydrogen-high": { "UncachedInput": 1.50, "CachedInput": 0.075, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 7.50 },
+    "gemini-4-hydrogen-xhigh": { "UncachedInput": 1.50, "CachedInput": 0.075, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 7.50 }
   }
 }
