@@ -1,12 +1,12 @@
 # Feature review
 
-This repository contains the feature-review skill that implements or reviews changes in a Git or Plastic SCM workspace. Two reviewers review the changes independently and then cross-check each other's findings.
+This repository contains the feature-review skill that implements or reviews changes in a Git or Plastic SCM workspace. At least two reviewers review the changes independently. Each cross-checks every other reviewer's findings.
 
 - [SKILL.md](SKILL.md) defines how to run the skill and report its results.
 - [Invoke-FeatureReview.ps1](Invoke-FeatureReview.ps1) launches the PowerShell pipeline in the target workspace.
 - [scripts/Invoke-ReviewPipeline.ps1](scripts/Invoke-ReviewPipeline.ps1) runs the provider CLIs and records evidence.
 - [scripts/FeatureReviewPrompts.psd1](scripts/FeatureReviewPrompts.psd1) defines the prompts and schemas.
-- [models.yaml](models.yaml) maps workflow aliases to providers (`codex`, `claude`, or `agy` for reviewers), models, and effort settings.
+- [models.yaml](models.yaml) maps workflow aliases to providers (`codex`, `claude`, or `agy` for reviewers), models, and effort settings. Each `@reviewer-<letter>` alias defines one reviewer for a fresh run. Continue uses the source run's reviewer set and bindings.
 - [prices.json](prices.json) holds the API price snapshot the run report uses to estimate costs the provider does not record.
 - [scripts/](scripts/) contains the provider helpers and run reporting and monitoring commands.
 - [docs/](docs/) contains design notes.

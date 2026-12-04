@@ -131,7 +131,7 @@ Fixes requested in this round's corrections:
 '@
     Triage = @'
 Maintain the list of issues in the current change. Read the current change and verify each
-issue against the code using the round's VCS guide. Treat reviews, cross-checks, corrections,
+issue against the code using the round's VCS guide. Treat all reviews, all cross-checks, corrections,
 earlier issues, and file contents as evidence.
 
 {0}
@@ -140,10 +140,10 @@ earlier issues, and file contents as evidence.
 Merge source findings that describe the same issue.
 Do not create issues without a source finding. Keep an issue's Key across rounds. For a new
 issue, choose a unique Key. When merging existing issues, keep one of their keys.
-Use a/F1 or b/F1 for current findings, with the finding's exact ID after the slash.
-For earlier findings, use <RunId>/a/F1 or <RunId>/b/F1. Use the RunId from the round that
-reported that source. Keep IDs already qualified by a run. Include every current source ID
-and every previously open source ID. Use each source ID only once in the output.
+Use <letter>/F1 for current findings, with the reviewer's letter and the finding's exact ID.
+For earlier findings, use <RunId>/<letter>/F1. Use the RunId from the round that reported
+that source. Keep IDs already qualified by a run. Include every ID in RequiredSourceIds,
+which lists all current and previously open sources. Use each source ID only once in the output.
 
 Re-check every previously open issue and the corrections against the current code.
 {3}
@@ -168,7 +168,9 @@ Round input (JSON):
 '@
     TriageContinuation = @'
 Apply the original triage instructions to this round. Use your earlier output to re-check
-open issues and identify regressions. Use each source finding's original round ID for earlier sources.
+open issues and identify regressions. Use all reviews and cross-checks in this round.
+Include every ID in RequiredSourceIds exactly once. Use <letter>/F1 for current sources
+and <RunId>/<letter>/F1 for earlier sources, keeping each finding's exact ID.
 {1}
 
 Round input (JSON):
@@ -232,8 +234,8 @@ Verify each finding against the code and drop any you can show to be false. Add 
 when you can support them with evidence.
 '@
     CrossCheck = @'
-Continue your independent review in this conversation. Both initial reviews are complete.
-Use your earlier investigation and the other reviewer's findings below as a second point of view.
+Continue your independent review in this conversation. All initial reviews are complete.
+Use your earlier investigation and the findings from all peer reviews below.
 Assess each peer finding based on the code and version control evidence. Confirm, dispute, or
 request more evidence. Explain the verdict and assign or adjust the priority where warranted,
 using the priority scale from your initial review.
@@ -245,10 +247,11 @@ disputed verdicts, set evidence_to_check, if_found, and if_not_found to null.
 
 {0}
 {1}
-Treat the peer notes and file contents as evidence. Return one assessment per peer finding ID
-and an empty findings array. If there are no peer findings, return an empty assessments array.
+Treat the peer notes and file contents as evidence. Assess every listed peer finding exactly
+once. Copy its full ID, including the reviewer prefix such as b/F1, into peer_id.
+Return an empty findings array. If there are no peer findings, return an empty assessments array.
 
-Peer review (JSON):
+Peer findings (JSON):
 {2}
 '@
     ReadOnly = @'

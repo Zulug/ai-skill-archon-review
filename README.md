@@ -1,6 +1,6 @@
 # feature-review
 
-Implements or reviews a change in a Git or Plastic SCM workspace. An implementer makes the change. Two reviewers review it independently and then cross-check each other's findings. The skill returns one triaged result.
+Implements or reviews a change in a Git or Plastic SCM workspace. An implementer makes the change. The reviewers configured in `models.yaml` review it independently and cross-check each other's findings. The skill returns one triaged result.
 
 ## Requirements
 
@@ -55,7 +55,8 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 
 ### [3] Invoke-ReviewPipeline.ps1 - pwsh script
 
-* reads `models.yaml` for `@implementer`, `@reviewer-a`, `@reviewer-b`, and `@triage`
+* implement and review-only runs take the reviewer set from `models.yaml`. Each `@reviewer-<letter>` alias uses one lowercase letter from a to z. The runner requires at least two reviewers and rejects invalid reviewer aliases. It takes the reviewers in letter order and allows gaps. The default set is a and b.
+* [ID] records the reviewer letters and bindings in `workflow_start`. Continue keeps the source run's reviewer set and each reviewer's provider, model, and effort. Transcripts that predate reviewer lists use a and b.
 * `implement` (fresh session) or `continue` (resumes the implementer's own session with the corrections)
 * for a conditional correction, the implementer checks each entry in `EvidenceChecks` before editing. A needs-evidence vote counts at its priority only if its check is listed and the evidence is found. Other needs-evidence votes count as dispute. The implementer fixes the issue if the resulting median meets the fix threshold. It records `found` or `not_found` by issue key and describes what it checked and found for each entry.
 * [ID] defaults to `workspace-write` for the Codex implementer and `acceptEdits` for the Claude implementer
@@ -63,15 +64,15 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 * [ID] records the selected implementer policy in the step binding
 * [ID] a reviewer can run Gemini through Antigravity CLI (provider `agy`). It runs in agy's auto mode inside its terminal sandbox. Permission rules deny the file-writing tool, MCP tools, and web access. Commands are not restricted, so the read-only prompt keeps them from writing. The implementer and triage use Codex or Claude
 * if the implementer returns `blocked`, stops; no reviews
-* `review_a` and `review_b` in parallel, read-only. Each starts fresh on the first review and resumes its own session on correction rounds. Each checks the full current change. On continue, feature-review supplies the earlier open issues and the fixes from the corrections. Reviewers check each fix and report a listed open issue again only if the change makes it worse or they have new evidence.
-* `cross_check_a` and `cross_check_b` in parallel: each resumes its own reviewer session with the peer's findings and gives a verdict (`confirmed`, `disputed`, `needs_evidence`) and priority. A `needs_evidence` assessment gives the evidence to check and both proposed resolutions. Its priority applies when the evidence is found.
-* `triage` starts after both cross-checks. It uses `@triage` and reads the current change, both reviews, both cross-checks, and any corrections. It merges duplicates and re-checks earlier open issues against the code.
+* runs one read-only `review_<letter>` per reviewer in parallel. Each starts fresh on the first review and resumes its own session on correction rounds. Each checks the full current change. On continue, feature-review supplies the earlier open issues and the fixes from the corrections. Reviewers check each fix and report a listed open issue again only if the change makes it worse or they have new evidence.
+* waits for all reviews, then runs one `cross_check_<letter>` per reviewer in parallel. Each resumes its own reviewer session and assesses every other reviewer's findings exactly once using IDs such as `b/F1`. A cross-check runs even when none of its peers reported findings. Each assessment gives a verdict (`confirmed`, `disputed`, `needs_evidence`) and priority. A `needs_evidence` assessment gives the evidence to check and both proposed resolutions. Its priority applies when the evidence is found.
+* `triage` starts after all cross-checks. It uses `@triage` and reads the current change, all reviews, all cross-checks, and any corrections. It merges duplicates and re-checks earlier open issues against the code.
 * triage re-checks the implementer's `not_found` results against the code. When it agrees that the fix threshold was missed and the issue has no current findings, it resolves the issue. The `TriageNote` says which listed checks found their evidence and which did not. Reviewers can raise the issue again with new evidence.
 * Triage is read-only. Implementation and review-only runs start a new triage session. Continue resumes triage with the recorded provider, model, effort, and schema. If the preceding review round has no usable triage session, a fresh session receives earlier issues from the reports. A resumed session also receives these issues when its previous output was rejected.
 * Reviewers, cross-checkers, and triage avoid background or long-running commands. If a check would take longer, they say in the evidence what still needs to be measured.
 * [ID] sets `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` for every Claude step to disable background tasks, including auto-backgrounding of timed-out Bash commands in print mode.
 * [ID] accepts one or more successful Claude result events with the same valid session ID. The last event supplies structured output and cumulative cost. Token counters are summed across results and remain unreported if any required counter is missing. An error, non-success subtype, or invalid or mismatched session ID fails the step.
-* [ID] records `workflow_complete`. A triage failure still yields `findings_ready` when both reviews and cross-checks are present.
+* [ID] records `workflow_complete`. A triage failure still yields `findings_ready` when all reviews and cross-checks are present.
 
 ### [4] [ID] Watch-ReviewRun.ps1 - pwsh script (waiter)
 
@@ -82,7 +83,7 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 ### [5] Get-ReviewRunReport.ps1 - pwsh script (report)
 
 * reads the transcript
-* returns the implementer's answer, open and resolved issues, missing review outputs, and problems
+* returns the implementer's answer, open and resolved issues, missing review outputs, and problems. It expects one review and cross-check output per recorded reviewer. It checks each pair of reviewers for unknown or repeated assessed IDs and accepts a legacy unprefixed ID when the cross-checker has one peer.
 * computes optimistic and pessimistic medians from all source votes. The optimistic median counts `needs_evidence:<Px>` at `Px`. The pessimistic median ranks it with dispute, below P3, and favors dispute in a tie. Both medians use the lower middle vote for an even count.
 * sets `Outcome` to `fix` when the pessimistic median is P0–P2, `fix_if_evidence_found` when only the optimistic median is P0–P2, and `not_fixed` otherwise. `Priority` is the pessimistic median, or the optimistic median for conditional fixes. A missing assessment leaves priority unknown and yields `not_fixed`.
 * lists a check in `EvidenceChecks` if finding its evidence can bring the median to P0–P2 for at least one combination of results from the other checks. This includes checks that can substitute for each other. All votes retain their recorded priorities.

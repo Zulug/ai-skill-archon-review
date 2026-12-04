@@ -45,7 +45,10 @@ function Read-ReviewTranscript([string]$Path) {
     if (![string]::Equals($root, $start.workspace, $comparison)) {
         throw "The run belongs to a different workspace. Workspace=$($start.workspace)"
     }
-    @{ Path = $log.FullName; Start = $start; RunId = $runId.ToString('D'); Events = $events; Truncated = $truncated }
+    @{
+        Path = $log.FullName; Start = $start; RunId = $runId.ToString('D'); Events = $events; Truncated = $truncated
+        ReviewerLetters = @(if ($null -eq $start.reviewers) { 'a', 'b' } else { $start.reviewers })
+    }
 }
 
 $current = Read-ReviewTranscript $Transcript
@@ -79,7 +82,12 @@ function Get-UsageDelta($Total, $Prior) {
     [pscustomobject]$delta
 }
 
-$expected = @{ review_a = 'findings'; review_b = 'findings'; cross_check_a = 'assessments'; cross_check_b = 'assessments' }
+$reviewerLetters = $current.ReviewerLetters
+$expected = @{}
+foreach ($side in $reviewerLetters) {
+    $expected["review_$side"] = 'findings'
+    $expected["cross_check_$side"] = 'assessments'
+}
 $outputs = @{}
 $nodesByStep = @{}
 $completedNodes = @($events | Where-Object type -eq 'node_complete')
@@ -88,38 +96,59 @@ foreach ($node in $completedNodes) {
     if ($node.output) { $outputs[$node.step] = $node.output }
 }
 
-function Get-SourceFindings($Outputs) {
-    foreach ($origin in 'a', 'b') {
-        $peer = if ($origin -eq 'a') { 'b' } else { 'a' }
-        $check = $Outputs["cross_check_$peer"]
-        foreach ($finding in $Outputs["review_$origin"].findings) {
-            $matches = @($check.assessments | Where-Object { $_.peer_id -ceq $finding.id })
-            $assessment = if ($matches.Count -eq 1) { $matches[0] }
-            $verdict = if ($assessment) { $assessment.verdict }
-                elseif ($check) { 'not_assessed' }
-                else { 'cross_check_unavailable' }
-            $assessedPriority = if ($assessment.priority -ceq 'unassigned') { $finding.priority } else { $assessment.priority }
-            $peerVote = switch -CaseSensitive ($verdict) {
-                'confirmed' { $assessedPriority }
-                'disputed' { 'dispute' }
-                'needs_evidence' { "needs_evidence:${assessedPriority}" }
+function Get-AssessmentGroups($Outputs, [string[]]$ReviewerLetters) {
+    $groups = @{}
+    foreach ($checker in $ReviewerLetters) {
+        $check = $Outputs["cross_check_$checker"]
+        if ($null -eq $check.assessments) { continue }
+        $peers = @($ReviewerLetters -cne $checker)
+        $groups[$checker] = $check.assessments | Group-Object -CaseSensitive -AsHashTable -Property {
+            if ($peers.Count -eq 1 -and $_.peer_id -cnotmatch '^[a-z]/') {
+                "$($peers[0])/$($_.peer_id)"
+            } else {
+                [string]$_.peer_id
             }
-            [pscustomobject]@{
-                Id = "$origin/$($finding.id)"
-                Location = $finding.location
-                Evidence = $finding.evidence
-                Impact = $finding.impact
-                ProposedFix = $finding.proposed_fix
-                Votes = @($finding.priority; if ($peerVote) { $peerVote })
-                Assessments = @([pscustomobject]@{
+        }
+        if (!$groups[$checker]) { $groups[$checker] = @{} }
+    }
+    $groups
+}
+
+function Get-SourceFindings($Outputs, [string[]]$ReviewerLetters, $AssessmentGroups) {
+    foreach ($origin in $ReviewerLetters) {
+        foreach ($finding in $Outputs["review_$origin"].findings) {
+            $id = "$origin/$($finding.id)"
+            $assessments = @(foreach ($peer in $ReviewerLetters -cne $origin) {
+                $group = $AssessmentGroups[$peer]
+                $assessment = if ($group -and $group[$id].Count -eq 1) { $group[$id][0] }
+                [pscustomobject]@{
                     Reviewer = "cross_check_$peer"
-                    Verdict = $verdict
+                    Verdict = if ($assessment) { $assessment.verdict }
+                        elseif ($AssessmentGroups.ContainsKey($peer)) { 'not_assessed' }
+                        else { 'cross_check_unavailable' }
                     Priority = $assessment.priority
                     Rationale = $assessment.rationale
                     EvidenceToCheck = $assessment.evidence_to_check
                     IfFound = $assessment.if_found
                     IfNotFound = $assessment.if_not_found
+                }
+            })
+            [pscustomobject]@{
+                Id = $id
+                Location = $finding.location
+                Evidence = $finding.evidence
+                Impact = $finding.impact
+                ProposedFix = $finding.proposed_fix
+                Votes = @($finding.priority; foreach ($assessment in $assessments) {
+                    $priority = if ($assessment.Priority -ceq 'unassigned') { $finding.priority } else { $assessment.Priority }
+                    switch -CaseSensitive ($assessment.Verdict) {
+                        'confirmed' { $priority }
+                        'disputed' { 'dispute' }
+                        'needs_evidence' { "needs_evidence:$priority" }
+                    }
                 })
+                ExpectedVotes = $ReviewerLetters.Count
+                Assessments = $assessments
             }
         }
     }
@@ -172,7 +201,7 @@ function Get-ConditionalEvidenceChecks($Sources) {
 
 function ConvertTo-ReportFinding($Issue, $Sources) {
     $votes = @($Sources | ForEach-Object Votes)
-    $completeVotes = @($Sources | Where-Object { $_.Votes.Count -ne 2 }).Count -eq 0
+    $completeVotes = @($Sources | Where-Object { $_.Votes.Count -ne $_.ExpectedVotes }).Count -eq 0
     $isOpen = $Issue.Status -cne 'resolved'
     $decision = if (!$completeVotes) {
         @{ Outcome = 'not_fixed'; Priority = $null }
@@ -211,7 +240,7 @@ function Get-TriagedFindings($Issues, $CurrentSources, $PreviousOpenSourceIds) {
     $sourceIds = @($Issues | ForEach-Object SourceIds)
     $neededRuns = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($id in $sourceIds) {
-        if ($id -match '^([0-9a-f-]{36})/[ab]/') { [void]$neededRuns.Add($Matches[1]) }
+        if ($id -cmatch '^([0-9a-f-]{36})/[a-z]/') { [void]$neededRuns.Add($Matches[1]) }
     }
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     [void]$seen.Add($current.RunId)
@@ -224,7 +253,8 @@ function Get-TriagedFindings($Issues, $CurrentSources, $PreviousOpenSourceIds) {
             foreach ($node in $earlier.Events) {
                 if ($node.type -ceq 'node_complete') { $earlierOutputs[$node.step] = $node.output }
             }
-            foreach ($source in Get-SourceFindings $earlierOutputs) {
+            $earlierGroups = Get-AssessmentGroups $earlierOutputs $earlier.ReviewerLetters
+            foreach ($source in Get-SourceFindings $earlierOutputs $earlier.ReviewerLetters $earlierGroups) {
                 $source.Id = "$($earlier.RunId)/$($source.Id)"
                 $sources.Add($source.Id, $source)
             }
@@ -243,7 +273,7 @@ function Get-TriagedFindings($Issues, $CurrentSources, $PreviousOpenSourceIds) {
             if (!$seenIds.Add($id)) { throw "Triage repeated source ID '$id'." }
             $sources[$id]
         })
-        $earlierIds = @($issue.SourceIds -cnotmatch '^[ab]/')
+        $earlierIds = @($issue.SourceIds -cnotmatch '^[a-z]/')
         $openIds = @($earlierIds | Where-Object { $_ -cin $PreviousOpenSourceIds })
         $statusProblem = switch -CaseSensitive ($issue.Status) {
             'new' { if ($earlierIds.Count) { 'requires only current-round source IDs' } }
@@ -299,7 +329,8 @@ if (!$done) {
         if ($failure) { $problems.Add($failure.message) } else { $problems.Add('The run has no completion event yet.') }
     }
 }
-$currentSources = @(Get-SourceFindings $outputs)
+$assessmentGroups = Get-AssessmentGroups $outputs $reviewerLetters
+$currentSources = @(Get-SourceFindings $outputs $reviewerLetters $assessmentGroups)
 $triageAvailable = $false
 $resolved = @()
 if ($outputs.triage -and $null -ne $outputs.triage.issues) {
@@ -327,16 +358,21 @@ if (!$triageAvailable) {
     })
 }
 # A repeated ID leaves that finding not_assessed above.
-foreach ($origin in @('a', 'b')) {
-    $peer = if ($origin -eq 'a') { 'b' } else { 'a' }
-    $check = $outputs["cross_check_$peer"]
-    if (!$check -or !$outputs.ContainsKey("review_$origin")) { continue }
-    $ids = @($outputs["review_$origin"].findings | ForEach-Object id)
-    $assessed = @($check.assessments | ForEach-Object peer_id)
-    $unknown = @($assessed | Where-Object { $_ -cnotin $ids } | Sort-Object -Unique)
-    $repeated = @($assessed | Group-Object -CaseSensitive | Where-Object Count -gt 1 | ForEach-Object Name)
-    if ($unknown.Count) { $problems.Add("cross_check_$peer assessed finding IDs that review_$origin did not report: $($unknown -join ', ').") }
-    if ($repeated.Count) { $problems.Add("cross_check_$peer assessed these findings more than once, so they are not_assessed: $($repeated -join ', ').") }
+foreach ($checker in $reviewerLetters) {
+    $group = $assessmentGroups[$checker]
+    if (!$group) { continue }
+    $peers = @($reviewerLetters -cne $checker)
+    foreach ($origin in $peers) {
+        if (!$outputs.ContainsKey("review_$origin")) { continue }
+        $ids = @($outputs["review_$origin"].findings | ForEach-Object { "$origin/$($_.id)" })
+        $assessed = @($group.Keys -clike "$origin/*" | Sort-Object -CaseSensitive)
+        $unknown = @($assessed | Where-Object { $_ -cnotin $ids })
+        $repeated = @($assessed | Where-Object { $group[$_].Count -gt 1 })
+        if ($unknown.Count) { $problems.Add("cross_check_$checker assessed finding IDs that review_$origin did not report: $($unknown -join ', ').") }
+        if ($repeated.Count) { $problems.Add("cross_check_$checker assessed these findings more than once, so they are not_assessed: $($repeated -join ', ').") }
+    }
+    $invalid = @($group.Keys | Where-Object { $_ -cnotmatch '^[a-z]/' -or $_.Substring(0, 1) -cnotin $peers } | Sort-Object -CaseSensitive)
+    if ($invalid.Count) { $problems.Add("cross_check_$checker assessed IDs without a valid peer prefix: $($invalid -join ', ').") }
 }
 function Set-ResumedTurnUsage($Step, $PriorTokens, $PriorUsd, [string]$PriorLabel) {
     if ($Step.Provider -in @('codex', 'agy')) {
@@ -500,7 +536,7 @@ if ($implementNode) {
 }
 
 $missingOutputs = @(if ($implementer.Status -ne 'blocked') {
-    $expected.Keys | Where-Object { -not $outputs.ContainsKey($_) } | Sort-Object
+    $expected.Keys | Where-Object { $null -eq $outputs[$_].($expected[$_]) } | Sort-Object
 })
 if ($done -and $missingOutputs.Count) {
     $problems.Insert(0, "The run completed, but these outputs are missing: $($missingOutputs -join ', '). Their verdicts are unknown.")
@@ -528,16 +564,19 @@ $report = [ordered]@{
 }
 if ($IncludeContinuation) {
     $report.ContinueFrom = $start.continue_from
-    $report.ReviewerSessions = @{}
+    $report.ReviewerLetters = $reviewerLetters
+    $report.ReviewerModels = $start.reviewer_models
+    $report.ReviewerSessions = [ordered]@{}
     $report.TriageAvailable = $triageAvailable
     $report.TriageSession = $null
-    foreach ($side in 'a', 'b', 'triage') {
+    foreach ($side in $reviewerLetters + 'triage') {
         $node = if ($side -eq 'triage') { $nodesByStep.triage } else { $nodesByStep["cross_check_$side"] }
-        if (!$node) { continue }
-        $binding = $node.execution.binding
-        $session = @{
-            Provider = $binding.provider; Model = $binding.model.requested; Effort = $binding.effort
-            SessionId = $node.session_id; Tokens = $node.tokens; CostUsd = $node.cost_usd
+        $session = if ($node) {
+            $binding = $node.execution.binding
+            @{
+                Provider = $binding.provider; Model = $binding.model.requested; Effort = $binding.effort
+                SessionId = $node.session_id; Tokens = $node.tokens; CostUsd = $node.cost_usd
+            }
         }
         if ($side -eq 'triage') { $report.TriageSession = $session }
         else { $report.ReviewerSessions[$side] = $session }

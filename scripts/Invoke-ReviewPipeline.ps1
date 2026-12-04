@@ -9,6 +9,7 @@ param(
     [string]$Corrections,
     $SourceImplementer,
     [hashtable]$SourceReviewers = @{},
+    [string[]]$SourceReviewerLetters = @(),
     $SourceTriage,
     [switch]$TriageNeedsEarlierIssues,
     [object[]]$PreviousOpen = @(),
@@ -21,11 +22,26 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ReviewSession.ps1')
 . (Join-Path $PSScriptRoot 'ReviewRun.ps1')
 
-function Get-ReviewModels([string[]]$Aliases) {
+function Read-ReviewModelAliases {
     $settings = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../models.yaml') -Raw | ConvertFrom-Json -AsHashtable
+    $settings.aliases
+}
+
+function Get-ReviewerLetters($Aliases) {
+    $letters = @(foreach ($alias in $Aliases.Keys | Where-Object { $_ -like '@reviewer-*' } | Sort-Object) {
+        if ($alias -cnotmatch '^@reviewer-([a-z])\z') {
+            throw "Invalid reviewer alias '$alias' in models.yaml. Use @reviewer- followed by one lowercase letter a-z."
+        }
+        $Matches[1]
+    })
+    if ($letters.Count -lt 2) { throw 'Configure at least two reviewer aliases in models.yaml.' }
+    $letters
+}
+
+function Get-ReviewModels($Aliases, [string[]]$Names) {
     $models = @{}
-    foreach ($alias in $Aliases) {
-        $model = $settings.aliases."@$alias"
+    foreach ($alias in $Names) {
+        $model = $Aliases."@$alias"
         if ($model.provider -cnotin @('codex', 'claude', 'agy') -or $model.model -isnot [string] -or
             $model.effort -isnot [string] -or !$model.model.Trim() -or !$model.effort.Trim()) {
             throw "Set a provider, model, and effort for @$alias in models.yaml."
@@ -196,22 +212,30 @@ $transcript = $Run.Transcript
 try {
     if ($lease) { Write-Host "[workflow] Transcript: $transcript" }
     if ($ContinueFrom) { $launch.ContinueFrom = (Get-Item -LiteralPath $ContinueFrom).FullName }
-    Write-ReviewRunStart $Run $launch $VcsGuide
-
-    $aliases = @(foreach ($side in 'a', 'b') { if (!$SourceReviewers[$side]) { "reviewer-$side" } })
+    $modelAliases = if ($Mode -ne 'continue') { Read-ReviewModelAliases }
+    $reviewerLetters = @(if ($Mode -eq 'continue') { $SourceReviewerLetters } else { Get-ReviewerLetters $modelAliases })
+    $aliases = @(foreach ($side in $reviewerLetters) {
+        if ($Mode -ne 'continue' -or !$SourceReviewers[$side]) { "reviewer-$side" }
+    })
     if ($Mode -eq 'implement') { $aliases += 'implementer' }
-    $models = Get-ReviewModels $aliases
+    if ($aliases.Count -and $Mode -eq 'continue') { $modelAliases = Read-ReviewModelAliases }
+    $models = Get-ReviewModels $modelAliases $aliases
     if ($SourceImplementer) {
         $models.implementer = @{
             Provider = $SourceImplementer.Provider; Model = $SourceImplementer.Model; Effort = $SourceImplementer.Effort
         }
     }
-    foreach ($side in $SourceReviewers.Keys) {
+    $reviewerModels = [ordered]@{}
+    foreach ($side in $reviewerLetters) {
         $session = $SourceReviewers[$side]
-        $models["reviewer-$side"] = @{
-            Provider = $session.Provider; Model = $session.Model; Effort = $session.Effort
+        if ($Mode -eq 'continue' -and $session) {
+            $models["reviewer-$side"] = @{
+                Provider = $session.Provider; Model = $session.Model; Effort = $session.Effort
+            }
         }
+        $reviewerModels[$side] = $models["reviewer-$side"]
     }
+    Write-ReviewRunStart $Run $launch $VcsGuide $reviewerLetters $reviewerModels
     $executables = @{}
     foreach ($provider in @($models.Values.Provider | Sort-Object -Unique)) {
         $executables[$provider] = Resolve-ReviewExecutable $provider
@@ -247,7 +271,7 @@ try {
         $openJson = ConvertTo-Json -InputObject $PreviousOpen -Depth 20
         $prompts.ReviewContinuation -f $openJson, $Corrections
     }
-    $reviewSpecs = foreach ($side in 'a', 'b') {
+    $reviewSpecs = foreach ($side in $reviewerLetters) {
         $reviewer = $models["reviewer-$side"]
         $reviewMethod = if ($reviewer.Provider -ceq 'codex') {
             $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
@@ -260,7 +284,7 @@ try {
         }
         $session = $SourceReviewers[$side]
         if ($reviewContinuation) { $spec.Prompt = $reviewContinuation + "`n`n" + $spec.Prompt }
-        if ($session) {
+        if ($session.SessionId) {
             $spec.SessionId = [guid]$session.SessionId
             $spec.PriorTokens = $session.Tokens
             $spec.PriorCostUsd = $session.CostUsd
@@ -268,30 +292,44 @@ try {
         $spec
     }
     $reviews = Invoke-ReviewSteps $reviewSpecs
-    $crossCheckSpecs = foreach ($spec in $reviewSpecs) {
-        $peer = if ($spec.Id -eq 'review_a') { 'review_b' } else { 'review_a' }
-        $peerJson = ConvertTo-Json -InputObject $reviews[$peer].Result -Depth 20
-        $models[$spec.Id.Replace('review_', 'reviewer-')] + @{
-            Id = $spec.Id.Replace('review_', 'cross_check_')
+    $crossCheckSpecs = foreach ($side in $reviewerLetters) {
+        $peerFindings = @(foreach ($peer in $reviewerLetters -cne $side) {
+            foreach ($finding in $reviews["review_$peer"].Result.findings) {
+                [pscustomobject]@{
+                    id = "$peer/$($finding.id)"; location = $finding.location; evidence = $finding.evidence
+                    impact = $finding.impact; proposed_fix = $finding.proposed_fix; priority = $finding.priority
+                }
+            }
+        })
+        $peerJson = ConvertTo-Json -InputObject $peerFindings -Depth 20
+        $models["reviewer-$side"] + @{
+            Id = "cross_check_$side"
             Prompt = $prompts.CrossCheck -f $prompts.ReadOnly, $prompts.SearchRules, $peerJson
-            Schema = $spec.Schema; SessionId = [guid]$reviews[$spec.Id].SessionId; WriteAccess = $false
+            Schema = $prompts.ReviewSchema; SessionId = [guid]$reviews["review_$side"].SessionId; WriteAccess = $false
         }
     }
     $crossChecks = Invoke-ReviewSteps $crossCheckSpecs
     try {
         if ($Mode -ne 'continue') { $SourceTriage = $null }
-        $triageBinding = (Get-ReviewModels @('triage')).triage
-        if ($SourceTriage) {
-            $triageBinding = @{
+        $triageBinding = if ($SourceTriage) {
+            @{
                 Provider = $SourceTriage.Provider; Model = $SourceTriage.Model; Effort = $SourceTriage.Effort
             }
+        } else {
+            if ($null -eq $modelAliases) { $modelAliases = Read-ReviewModelAliases }
+            (Get-ReviewModels $modelAliases @('triage')).triage
         }
         if ($triageBinding.Provider -cnotin @('codex', 'claude')) { throw 'Triage requires Codex or Claude.' }
         $roundInput = [ordered]@{
             RunId = $Run.RunId; VcsGuide = $VcsGuide; Corrections = $Corrections
             EvidenceResults = $implementer.Result.evidence_results
-            review_a = $reviews.review_a.Result; review_b = $reviews.review_b.Result
-            cross_check_a = $crossChecks.cross_check_a.Result; cross_check_b = $crossChecks.cross_check_b.Result
+            RequiredSourceIds = @(foreach ($side in $reviewerLetters) {
+                foreach ($finding in $reviews["review_$side"].Result.findings) { "$side/$($finding.id)" }
+            }) + @($PreviousOpen | ForEach-Object SourceIds)
+        }
+        foreach ($side in $reviewerLetters) {
+            $roundInput["review_$side"] = $reviews["review_$side"].Result
+            $roundInput["cross_check_$side"] = $crossChecks["cross_check_$side"].Result
         }
         if (!$SourceTriage -or $TriageNeedsEarlierIssues) {
             $roundInput.PreviousOpen = $PreviousOpen

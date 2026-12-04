@@ -22,7 +22,7 @@ function Get-ReviewContinuation([string]$Transcript, [string]$Workspace) {
         if ($source.MissingReviewOutputs.Count) {
             throw "The earlier run is missing review outputs: $($source.MissingReviewOutputs -join ', '). RunId=$($source.RunId)"
         }
-        foreach ($side in 'a', 'b') {
+        foreach ($side in $source.ReviewerLetters) {
             $session = $source.ReviewerSessions.$side
             $id = [guid]::Empty
             if (!$session.Provider -or !$session.Model -or !$session.Effort -or
@@ -31,7 +31,13 @@ function Get-ReviewContinuation([string]$Transcript, [string]$Workspace) {
             }
             $reviewers[$side] = $session
         }
+    } else {
+        foreach ($side in $source.ReviewerLetters) {
+            $binding = $source.ReviewerModels.$side
+            if ($binding) { $reviewers[$side] = $binding }
+        }
     }
+    $reviewerLetters = $source.ReviewerLetters
     $triage = $source.TriageSession
     $triageNeedsEarlierIssues = !$source.TriageAvailable
     $id = [guid]::Empty
@@ -45,10 +51,10 @@ function Get-ReviewContinuation([string]$Transcript, [string]$Workspace) {
     while ($source) {
         foreach ($issue in @($source.Findings) + @($source.Resolved)) {
             $issue.SourceIds = @(foreach ($sourceId in $issue.SourceIds) {
-                if ($sourceId -cmatch '^[ab]/') { "$($source.RunId)/$sourceId" } else { $sourceId }
+                if ($sourceId -cmatch '^[a-z]/') { "$($source.RunId)/$sourceId" } else { $sourceId }
             })
             foreach ($check in $issue.EvidenceChecks) {
-                if ($check.SourceId -cmatch '^[ab]/') { $check.SourceId = "$($source.RunId)/$($check.SourceId)" }
+                if ($check.SourceId -cmatch '^[a-z]/') { $check.SourceId = "$($source.RunId)/$($check.SourceId)" }
             }
         }
         $open.AddRange([object[]]$source.Findings)
@@ -62,7 +68,8 @@ function Get-ReviewContinuation([string]$Transcript, [string]$Workspace) {
         if (!$seen.Add($source.RunId)) { throw "The continuation history repeats a run. RunId=$($source.RunId)" }
     }
     @{
-        SourceImplementer = $implementer; SourceReviewers = $reviewers; SourceTriage = $triage
+        SourceImplementer = $implementer; SourceReviewers = $reviewers; SourceReviewerLetters = $reviewerLetters
+        SourceTriage = $triage
         TriageNeedsEarlierIssues = $triageNeedsEarlierIssues
         PreviousOpen = @($open); PreviousResolved = $resolved
     }
@@ -121,13 +128,16 @@ function Start-ReviewRun($Run, $Launch) {
     }
 }
 
-function Write-ReviewRunStart($Run, $Launch, [string]$VcsGuide) {
-    Write-ReviewAtomicJson $Run.Transcript ([ordered]@{
+function Write-ReviewRunStart($Run, $Launch, [string]$VcsGuide, [string[]]$ReviewerLetters, $ReviewerModels) {
+    $entry = [ordered]@{
         type = 'workflow_start'; workflow_id = $Run.RunId; ts = [DateTime]::UtcNow.ToString('o')
         workflow_name = 'feature-review'; runner = 'powershell'; version = 1
         workspace = $Launch.Workspace; mode = $Launch.Mode; feature = $Launch.Feature
         vcs_guide = $VcsGuide; continue_from = if ($Launch.ContinueFrom) { $Launch.ContinueFrom }
-    })
+    }
+    if ($ReviewerLetters) { $entry.reviewers = $ReviewerLetters }
+    if ($ReviewerModels) { $entry.reviewer_models = $ReviewerModels }
+    Write-ReviewAtomicJson $Run.Transcript $entry
 }
 
 function Write-ReviewRunRecord($Run, [string]$Type, [System.Collections.IDictionary]$Fields, [switch]$Durable) {

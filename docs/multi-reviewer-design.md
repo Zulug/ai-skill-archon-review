@@ -1,6 +1,6 @@
 # More than two reviewers
 
-The pipeline uses two reviewers today. The priority and duplicate rules also apply to the two-reviewer pipeline.
+Implemented. The pipeline uses every `@reviewer-<letter>` alias in `models.yaml`, with a minimum of two reviewers. The default configuration uses a and b.
 
 ## Cross-check volume
 
@@ -70,8 +70,8 @@ open source ID and re-checks open issues against the current code each round. Th
 pools every vote from every source finding and applies the same median rule to the entire
 pool. It preserves the recorded assessments. Triage supplies no votes.
 
-Current source IDs use `a/F1` or `b/F1`. Earlier source IDs use the original run ID as a
-prefix, such as `<RunId>/a/F1`. The report follows the continuation history to read
+Current source IDs use the reviewer's letter as a prefix, such as `c/F1`. Earlier source IDs
+also include the original run ID, such as `<RunId>/c/F1`. The report follows the continuation history to read
 the original votes and assessments.
 
 `Findings` holds open issues with status `new`, `still_open`, or `regressed`. Issues
@@ -92,11 +92,11 @@ user. The report still computes the outcome from the source votes.
 
 ## Orchestration changes
 
-- Add a review step and a cross-check step per reviewer. Every cross-check depends on every
-  review, so the slowest review gates the cross-checks.
-- Replace each cross-check step's single peer review and the report's `review_a`/`review_b` mapping with lists.
-- Prefix finding IDs with their reviewer, such as `b/F1`, because each reviewer chooses its
-  own IDs. Each cross-check must assess every peer finding exactly once.
+- The pipeline runs one review step and one cross-check step per reviewer. Cross-checks start
+  after all reviews finish.
+- Each cross-check assesses every peer finding exactly once. It uses the reviewer's prefix
+  in the finding ID, such as `b/F1`.
+- Continue uses the reviewer set and bindings recorded in the source run's history.
 
 ## Independence and cost
 

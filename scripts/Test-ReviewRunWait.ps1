@@ -26,6 +26,226 @@ function Assert-Event($Run, $Lines, [string]$Type) {
     & $getReport -Transcript $event.Transcript -Workspace $workspace | ConvertFrom-Json
 }
 
+function Test-ReviewerPipeline {
+    # Replace the provider calls in an isolated copy. The pipeline builds the real step specs.
+    $fixtureRoot = Join-Path $tempRoot "feature-review-reviewers-$([guid]::NewGuid())"
+    $fixtureScripts = Join-Path $fixtureRoot 'scripts'
+    [void][IO.Directory]::CreateDirectory($fixtureScripts)
+    try {
+        foreach ($file in 'ReviewRun.ps1', 'ReviewSession.ps1', 'FeatureReviewPrompts.psd1') {
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $fixtureScripts
+        }
+        $pipelinePath = Join-Path $PSScriptRoot 'Invoke-ReviewPipeline.ps1'
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($pipelinePath, [ref]$null, [ref]$null)
+        $mockProviderCalls = {
+            function Resolve-ReviewExecutable([string]$Provider) { "fixture-$Provider" }
+
+            function Invoke-ReviewSteps([hashtable[]]$Specs, [switch]$Optional) {
+                $results = @{}
+                $phase = $Specs[0].Id -creplace '_[a-z]$', ''
+                if ($phase -cin 'review', 'cross_check') {
+                    $expected = @($fixtureLetters | ForEach-Object { "${phase}_$_" })
+                    Assert-True (($Specs.Id -join ',') -ceq ($expected -join ',')) "Incorrect $phase batch."
+                }
+                foreach ($spec in $Specs) {
+                    $side = $spec.Id[-1].ToString()
+                    $sessionId = if ($spec.SessionId -eq [guid]::Empty) { [guid]::NewGuid() } else { $spec.SessionId }
+                    $result = switch ($phase) {
+                        { $_ -in 'implement', 'continue' } { $outputs.implement }
+                        'review' {
+                            if ($Mode -eq 'continue') {
+                                $binding = $originalSessions.$side
+                                Assert-True ($spec.Provider -ceq $binding.Provider -and $spec.Model -ceq $binding.Model -and
+                                    $spec.Effort -ceq $binding.Effort -and $spec.SessionId -eq [guid]$binding.SessionId) "review_$side lost its recorded binding or session."
+                            } else {
+                                Assert-True ($spec.SessionId -eq [guid]::Empty) "review_$side should start fresh."
+                            }
+                            $fixtureSessions[$side] = $sessionId
+                            $finding = $outputs.review_a.findings[0].Clone()
+                            $finding.id = 'F1'
+                            if ($side -eq 'c') { $finding.priority = 'P1' }
+                            @{ findings = @($finding); assessments = @() }
+                        }
+                        'cross_check' {
+                            Assert-True ($spec.SessionId -eq $fixtureSessions[$side]) "$($spec.Id) resumed another reviewer's session."
+                            $others = @($fixtureLetters -cne $side)
+                            $peerFindings = ($spec.Prompt -split 'Peer findings \(JSON\):\s*', 2)[1] | ConvertFrom-Json
+                            $expectedIds = @($others | ForEach-Object { "$_/F1" })
+                            Assert-True (($peerFindings.id -join ',') -ceq ($expectedIds -join ',')) "$($spec.Id) received incorrect peer IDs."
+                            if ($fixtureScenario -eq 'missing' -and $side -eq 'c') { continue }
+                            @{
+                                findings = @()
+                                assessments = @(foreach ($peer in $others) {
+                                    if ($peer -eq 'c' -and $side -eq 'b') {
+                                        $check = $needsEvidence.Clone()
+                                        $check.peer_id = 'c/F1'
+                                        $check.priority = 'P2'
+                                        $check
+                                    } else {
+                                        @{ peer_id = "$peer/F1"; verdict = 'confirmed'; priority = 'P3' }
+                                    }
+                                    if ($fixtureScenario -eq 'invalid' -and $side -eq 'a' -and $peer -eq 'c') {
+                                        @{ peer_id = 'c/F1'; verdict = 'confirmed'; priority = 'P1' }
+                                        @{ peer_id = 'c/F2'; verdict = 'confirmed'; priority = 'P1' }
+                                    }
+                                })
+                            }
+                        }
+                        'triage' {
+                            $roundJson = ($spec.Prompt -split 'Round input \(JSON\):\s*', 2)[1]
+                            $round = $roundJson | ConvertFrom-Json
+                            $required = @($fixtureLetters | ForEach-Object { "$_/F1" }) + @($PreviousOpen | ForEach-Object SourceIds)
+                            Assert-True (($round.RequiredSourceIds -join ',') -ceq ($required -join ',')) 'Triage received incorrect required source IDs.'
+                            foreach ($letter in $fixtureLetters) {
+                                Assert-True ($round."review_$letter".findings.id -ceq 'F1' -and
+                                    ($round.PSObject.Properties.Name -ccontains "cross_check_$letter")) "Triage did not receive both steps for $letter."
+                            }
+                            if ($fixtureScenario -in 'missing', 'invalid', 'fallback') { continue }
+                            @{
+                                issues = @(foreach ($letter in $fixtureLetters) {
+                                    $issue = $merged.Clone()
+                                    $issue.Key = $letter
+                                    $issue.SourceIds = @("$letter/F1")
+                                    if ($Mode -eq 'continue') {
+                                        $issue.Status = 'still_open'
+                                        $issue.SourceIds += "$($originalRun.RunId)/$letter/F1"
+                                    }
+                                    $issue
+                                })
+                            }
+                        }
+                    }
+                    if ($null -eq $result) { continue }
+                    $record = @{
+                        step = $spec.Id; output = $result; session_id = $sessionId.ToString('D')
+                        execution = @{ binding = @{ provider = $spec.Provider; model = @{ requested = $spec.Model }; effort = $spec.Effort } }
+                    }
+                    if ($phase -eq 'triage') { $record.previous_open_source_ids = $spec.PreviousOpenSourceIds }
+                    Write-ReviewRunRecord $Run 'node_complete' $record
+                    $results[$spec.Id] = @{ Result = $result; SessionId = $sessionId }
+                }
+                $results
+            }
+        }
+        $definitions = $ast.FindAll({
+            $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $args[0].Name -cin 'Resolve-ReviewExecutable', 'Invoke-ReviewSteps'
+        }, $false)
+        $pipeline = $ast.Extent.Text
+        foreach ($definition in $definitions | Sort-Object { $_.Extent.StartOffset } -Descending) {
+            $pipeline = $pipeline.Remove($definition.Extent.StartOffset, $definition.Extent.Text.Length)
+            if ($definition.Name -ceq 'Resolve-ReviewExecutable') {
+                $pipeline = $pipeline.Insert($definition.Extent.StartOffset, $mockProviderCalls.ToString())
+            }
+        }
+        $fixturePipeline = Join-Path $fixtureScripts 'Invoke-ReviewPipeline.ps1'
+        Set-Content -LiteralPath $fixturePipeline -Value $pipeline
+        $modelPath = Join-Path $fixtureRoot 'models.yaml'
+        $models = @{ aliases = [Collections.Specialized.OrderedDictionary]::new([StringComparer]::Ordinal) }
+        $models.aliases['@implementer'] = @{ provider = 'codex'; model = 'fixture-implementer'; effort = 'medium' }
+        $models.aliases['@reviewer-c'] = @{ provider = 'agy'; model = 'fixture-c'; effort = 'low' }
+        $models.aliases['@reviewer-b'] = @{ provider = 'claude'; model = 'fixture-b'; effort = 'high' }
+        $models.aliases['@reviewer-a'] = @{ provider = 'codex'; model = 'fixture-a'; effort = 'medium' }
+        $models.aliases['@triage'] = @{ provider = 'codex'; model = 'fixture-triage'; effort = 'medium' }
+        $fixtureLetters = @('a', 'b', 'c')
+        $fixtureSessions = @{}
+        foreach ($fixtureScenario in 'plain', 'fallback', 'missing', 'invalid', 'continue', 'two', 'gap', 'one', 'uppercase', 'suffix') {
+            $mode = if ($fixtureScenario -eq 'plain') { 'implement' }
+                elseif ($fixtureScenario -eq 'continue') { 'continue' }
+                else { 'review' }
+            $options = @{}
+            switch ($fixtureScenario) {
+                'continue' {
+                    $models.aliases.Remove('@reviewer-c')
+                    $models.aliases['@reviewer-a'].model = 'changed-after-source-run'
+                    $options = Get-ReviewContinuation $originalRun.Transcript $workspace
+                    $options.ContinueFrom = $originalRun.Transcript
+                    $options.Corrections = 'Fixture corrections'
+                    Assert-True ($options.PreviousOpen[2].EvidenceChecks[0].SourceId -ceq "$($originalRun.RunId)/c/F1") 'Continuation lost the earlier evidence-check source ID.'
+                }
+                'two' { $fixtureLetters = @('a', 'b') }
+                'gap' {
+                    $models.aliases.Remove('@reviewer-b')
+                    $models.aliases['@reviewer-c'] = @{ provider = 'agy'; model = 'fixture-c'; effort = 'low' }
+                    $fixtureLetters = @('a', 'c')
+                }
+                'one' { $models.aliases.Remove('@reviewer-c') }
+                'uppercase' { $models.aliases['@reviewer-A'] = $models.aliases['@reviewer-a'] }
+                'suffix' {
+                    $models.aliases.Remove('@reviewer-A')
+                    $models.aliases['@reviewer-x1'] = $models.aliases['@reviewer-a']
+                }
+            }
+            Set-Content -LiteralPath $modelPath -Value (ConvertTo-Json $models -Depth 6)
+            $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+            $fixtureLaunch = @{ Workspace = $workspace; Feature = 'Fixture'; Mode = $mode; ContinueFrom = $options.ContinueFrom }
+            $lease = Start-ReviewRun $run $fixtureLaunch
+            try {
+                $failure = $null
+                try {
+                    & $fixturePipeline @options -Workspace $workspace -Mode $mode -Feature 'Fixture' -VcsGuide 'Fixture guide' -EvidenceRoot $evidence -Run $run
+                } catch {
+                    $failure = $_
+                }
+                $expectedError = switch ($fixtureScenario) {
+                    'one' { 'Configure at least two reviewer aliases' }
+                    'uppercase' { "Invalid reviewer alias '@reviewer-A'" }
+                    'suffix' { "Invalid reviewer alias '@reviewer-x1'" }
+                }
+                if ($expectedError) {
+                    Assert-True ($failure.Exception.Message -clike "$expectedError*") "Incorrect discovery failure for $fixtureScenario."
+                    continue
+                }
+                if ($failure) { throw $failure }
+            } finally {
+                $lease.Dispose()
+            }
+            $report = & $getReport -Transcript $run.Transcript -Workspace $workspace -IncludeContinuation | ConvertFrom-Json
+            Assert-True (($report.ReviewerLetters -join ',') -ceq ($fixtureLetters -join ',') -and
+                $report.Findings.Count -eq $fixtureLetters.Count) "Incorrect report reviewer set for $fixtureScenario."
+            switch ($fixtureScenario) {
+                'plain' {
+                    $originalRun = $run
+                    $originalSessions = $report.ReviewerSessions
+                    Assert-True ($report.TriageAvailable -and !$report.MissingReviewOutputs.Count -and $report.ReviewerSessions.c.Provider -ceq 'agy' -and
+                        $report.Findings[2].Outcome -ceq 'fix_if_evidence_found' -and $report.Findings[2].Priority -ceq 'P2' -and
+                        !@($report.Findings | Where-Object { $_.Votes.Count -ne 3 }).Count) 'The three-reviewer report lost votes, priorities, or sessions.'
+                    $status = & $getStatus -RunId $run.RunId -EvidenceRoot $evidence | ConvertFrom-Json
+                    Assert-True (($status.Steps.Step -join ',') -ceq 'implement,review_a,review_b,review_c,cross_check_a,cross_check_b,cross_check_c,triage') 'Status omitted reviewer steps.'
+                }
+                'fallback' {
+                    Assert-True (!$report.TriageAvailable -and ($report.Findings.Priority -join ',') -ceq 'P3,P3,P2' -and
+                        ($report.Findings.SourceIds -join ',') -ceq 'a/F1,b/F1,c/F1') 'Fallback lost findings or their medians.'
+                }
+                'missing' {
+                    Assert-True (($report.MissingReviewOutputs -join ',') -ceq 'cross_check_c' -and
+                        'c' -cin $report.ReviewerSessions.PSObject.Properties.Name -and $null -eq $report.ReviewerSessions.c -and
+                        $null -eq $report.Findings[0].Priority -and $report.Findings[0].Votes.Count -eq 2 -and
+                        $report.Findings[0].Assessments[1].Verdict -ceq 'cross_check_unavailable' -and
+                        $report.Findings[2].Priority -ceq 'P2') 'Missing cross-check affected the wrong priorities.'
+                }
+                'invalid' {
+                    Assert-True ($report.Problems -clike '*cross_check_a*review_c*c/F2*' -and
+                        $report.Problems -clike '*cross_check_a*more than once*c/F1*' -and
+                        $report.Findings[2].Assessments[0].Verdict -ceq 'not_assessed' -and
+                        $null -eq $report.Findings[2].Priority) 'Invalid peer IDs were not reported for the right checker and finder.'
+                }
+                'continue' {
+                    Assert-True ($report.TriageAvailable -and $report.Findings[2].Votes.Count -eq 6 -and
+                        $report.Findings[2].SourceIds[1] -ceq "$($originalRun.RunId)/c/F1") (
+                        "The continued report lost earlier reviewer c votes. $($report.Problems -join ' ')")
+                }
+                { $_ -in 'two', 'gap' } {
+                    Assert-True ($report.TriageAvailable -and !$report.MissingReviewOutputs.Count -and
+                        !@($report.Findings | Where-Object { $_.Votes.Count -ne 2 }).Count) "The two-reviewer flow failed for $fixtureScenario."
+                }
+            }
+        }
+    } finally {
+        Remove-Item -LiteralPath $fixtureRoot -Recurse -Force
+    }
+}
+
 $launch = @{ Workspace = $workspace; Mode = 'implement'; Feature = "Fixture`nrequest" }
 $timeline = @(
     @{ At = 0; Start = @('implement'); Done = @() }
@@ -60,7 +280,7 @@ try {
     $triageJson = ConvertTo-Json -InputObject $outputs.triage -Depth 10
     Assert-True (Test-Json -Json $triageJson -Schema $prompts.TriageSchema) 'The merged issue fails the triage schema.'
 
-    # Test vote pools that the current two-reviewer transcripts cannot produce.
+    # Test the median and evidence checks for different vote pools.
     $reportAst = [System.Management.Automation.Language.Parser]::ParseFile($getReport, [ref]$null, [ref]$null)
     foreach ($definition in $reportAst.FindAll({
         $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
@@ -89,11 +309,13 @@ try {
     $sources = @(
         [pscustomobject]@{
             Id = 'a/A1'
+            ExpectedVotes = 2
             Votes = @('P1', 'needs_evidence:P2')
             Assessments = @([pscustomobject]@{ Reviewer = 'cross_check_b'; Verdict = 'needs_evidence'; Priority = 'P2' })
         }
         [pscustomobject]@{
             Id = 'b/B1'
+            ExpectedVotes = 2
             Votes = @('P2', 'needs_evidence:P3')
             Assessments = @([pscustomobject]@{ Reviewer = 'cross_check_a'; Verdict = 'needs_evidence'; Priority = 'P3' })
         }
@@ -254,6 +476,7 @@ try {
     }
     $conditionalCheck = @{ findings = @(); assessments = @($needsEvidence) }
     Assert-True (Test-Json -Json (ConvertTo-Json $conditionalCheck -Depth 10) -Schema $prompts.ReviewSchema) 'The conditional assessment fails the review schema.'
+    Test-ReviewerPipeline
     $notFound = @{ key = 'old'; result = 'not_found'; evidence = 'Every caller rejects empty strings before parsing.' }
     $sourceTranscript = $null
     foreach ($stage in 'first', 'blocked', 'resumed', 'missing', 'dispute_tie') {
