@@ -98,10 +98,11 @@ function Get-SourceFindings($Outputs) {
             $verdict = if ($assessment) { $assessment.verdict }
                 elseif ($check) { 'not_assessed' }
                 else { 'cross_check_unavailable' }
+            $assessedPriority = if ($assessment.priority -ceq 'unassigned') { $finding.priority } else { $assessment.priority }
             $peerVote = switch -CaseSensitive ($verdict) {
-                'confirmed' { if ($assessment.priority -ceq 'unassigned') { $finding.priority } else { $assessment.priority } }
+                'confirmed' { $assessedPriority }
                 'disputed' { 'dispute' }
-                'needs_evidence' { 'needs_evidence' }
+                'needs_evidence' { "needs_evidence:${assessedPriority}" }
             }
             [pscustomobject]@{
                 Id = "$origin/$($finding.id)"
@@ -115,37 +116,92 @@ function Get-SourceFindings($Outputs) {
                     Verdict = $verdict
                     Priority = $assessment.priority
                     Rationale = $assessment.rationale
+                    EvidenceToCheck = $assessment.evidence_to_check
+                    IfFound = $assessment.if_found
+                    IfNotFound = $assessment.if_not_found
                 })
             }
         }
     }
 }
 
-function Get-MedianPriority([string[]]$Votes) {
+function Get-MedianPriority([string[]]$Votes, [switch]$Optimistic) {
+    $rankedVotes = if ($Optimistic) {
+        $Votes -creplace '^needs_evidence:', ''
+    } else {
+        $Votes -creplace '^needs_evidence:.*$', 'needs_evidence'
+    }
     $rank = @{ needs_evidence = 0; dispute = 0; P3 = 1; P2 = 2; P1 = 3; P0 = 4 }
-    $ordered = @($Votes | Sort-Object { $rank[$_] })
+    $ordered = @($rankedVotes | Sort-Object { $rank[$_] })
     $median = $ordered[[int][math]::Floor(($ordered.Count - 1) / 2)]
-    if ($median -eq 'needs_evidence' -and 'dispute' -in $Votes) { return 'dispute' }
+    if ($median -eq 'needs_evidence' -and 'dispute' -in $rankedVotes) { return 'dispute' }
     $median
+}
+
+function Get-FindingDecision([string[]]$Votes) {
+    $pessimistic = Get-MedianPriority $Votes
+    $optimistic = Get-MedianPriority $Votes -Optimistic
+    $fixPriorities = @('P0', 'P1', 'P2')
+    if ($pessimistic -cin $fixPriorities) {
+        return @{ Outcome = 'fix'; Priority = $pessimistic }
+    }
+    if ($optimistic -cin $fixPriorities) {
+        return @{ Outcome = 'fix_if_evidence_found'; Priority = $optimistic }
+    }
+    @{ Outcome = 'not_fixed'; Priority = $pessimistic }
+}
+
+function Get-ConditionalEvidenceChecks($Sources) {
+    # A conditional fix needs some of its P0-P2 evidence votes to reach the threshold.
+    # Any one can be decisive when enough other checks are found to leave it one vote short.
+    foreach ($source in $Sources) {
+        foreach ($assessment in $source.Assessments | Where-Object Verdict -ceq 'needs_evidence') {
+            $priority = if ($assessment.Priority -ceq 'unassigned') { $source.Votes[0] } else { $assessment.Priority }
+            if ($priority -cnotin @('P0', 'P1', 'P2')) { continue }
+            [pscustomobject]@{
+                SourceId = $source.Id
+                Reviewer = $assessment.Reviewer
+                EvidenceToCheck = $assessment.EvidenceToCheck
+                IfFound = $assessment.IfFound
+                IfNotFound = $assessment.IfNotFound
+                Priority = $priority
+            }
+        }
+    }
 }
 
 function ConvertTo-ReportFinding($Issue, $Sources) {
     $votes = @($Sources | ForEach-Object Votes)
     $completeVotes = @($Sources | Where-Object { $_.Votes.Count -ne 2 }).Count -eq 0
-    [pscustomobject]@{
+    $isOpen = $Issue.Status -cne 'resolved'
+    $decision = if (!$completeVotes) {
+        @{ Outcome = 'not_fixed'; Priority = $null }
+    } elseif ($isOpen) {
+        Get-FindingDecision $votes
+    } else {
+        @{ Priority = Get-MedianPriority $votes }
+    }
+    $finding = [ordered]@{
         Key = $Issue.Key
         SourceIds = @($Issue.SourceIds)
         Location = $Issue.Location
         Evidence = $Issue.Evidence
         Impact = $Issue.Impact
         ProposedFix = $Issue.ProposedFix
-        Priority = $(if ($completeVotes) { Get-MedianPriority $votes })
+        Priority = $decision.Priority
         Votes = $votes
         Assessments = @($Sources | ForEach-Object Assessments)
         Status = $Issue.Status
         TriageNote = $Issue.TriageNote
         SuspectedFalsePositive = $Issue.SuspectedFalsePositive
     }
+    if ($isOpen) {
+        $finding.Outcome = $decision.Outcome
+        if ($decision.Outcome -ceq 'fix_if_evidence_found') {
+            $finding.EvidenceChecks = @(Get-ConditionalEvidenceChecks $Sources)
+        }
+    }
+    [pscustomobject]$finding
 }
 
 function Get-TriagedFindings($Issues, $CurrentSources, $PreviousOpenSourceIds) {
@@ -169,7 +225,8 @@ function Get-TriagedFindings($Issues, $CurrentSources, $PreviousOpenSourceIds) {
                 if ($node.type -ceq 'node_complete') { $earlierOutputs[$node.step] = $node.output }
             }
             foreach ($source in Get-SourceFindings $earlierOutputs) {
-                $sources.Add("$($earlier.RunId)/$($source.Id)", $source)
+                $source.Id = "$($earlier.RunId)/$($source.Id)"
+                $sources.Add($source.Id, $source)
             }
         }
         $path = $earlier.Start.continue_from
@@ -386,6 +443,9 @@ if ($implementNode) {
         Summary = $implementOutput.summary
         Assumptions = @($implementOutput.assumptions | Where-Object { $_ })
         Questions = @($implementOutput.questions | Where-Object { $_ })
+        EvidenceResults = @(foreach ($result in $implementOutput.evidence_results) {
+            [pscustomobject]@{ Key = $result.key; Result = $result.result; Evidence = $result.evidence }
+        })
         Provider = $binding.provider
         Model = $binding.model.requested
         Effort = $binding.effort

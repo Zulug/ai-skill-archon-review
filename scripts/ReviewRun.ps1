@@ -47,6 +47,9 @@ function Get-ReviewContinuation([string]$Transcript, [string]$Workspace) {
             $issue.SourceIds = @(foreach ($sourceId in $issue.SourceIds) {
                 if ($sourceId -cmatch '^[ab]/') { "$($source.RunId)/$sourceId" } else { $sourceId }
             })
+            foreach ($check in $issue.EvidenceChecks) {
+                if ($check.SourceId -cmatch '^[ab]/') { $check.SourceId = "$($source.RunId)/$($check.SourceId)" }
+            }
         }
         $open.AddRange([object[]]$source.Findings)
         if ($source.TriageAvailable) {

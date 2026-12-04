@@ -289,6 +289,7 @@ try {
         if ($triageBinding.Provider -cnotin @('codex', 'claude')) { throw 'Triage requires Codex or Claude.' }
         $roundInput = [ordered]@{
             RunId = $Run.RunId; VcsGuide = $VcsGuide; Corrections = $Corrections
+            EvidenceResults = $implementer.Result.evidence_results
             review_a = $reviews.review_a.Result; review_b = $reviews.review_b.Result
             cross_check_a = $crossChecks.cross_check_a.Result; cross_check_b = $crossChecks.cross_check_b.Result
         }
@@ -302,11 +303,12 @@ try {
         $inputJson = ConvertTo-Json -InputObject $roundInput -Depth 20
         $triageSpec = $triageBinding + @{
             Id = 'triage'; Schema = $prompts.TriageSchema; WriteAccess = $false
-            SessionId = [guid]::Empty; Prompt = $prompts.Triage -f $prompts.ReadOnly, $prompts.SearchRules, $inputJson
+            SessionId = [guid]::Empty
+            Prompt = $prompts.Triage -f $prompts.ReadOnly, $prompts.SearchRules, $inputJson, $prompts.TriageEvidenceResults
             PreviousOpenSourceIds = @($PreviousOpen | ForEach-Object SourceIds)
         }
         if ($SourceTriage) {
-            $triageSpec.Prompt = $prompts.TriageContinuation -f $inputJson
+            $triageSpec.Prompt = $prompts.TriageContinuation -f $inputJson, $prompts.TriageEvidenceResults
             $triageSpec.SessionId = [guid]$SourceTriage.SessionId
             $triageSpec.PriorTokens = $SourceTriage.Tokens
             $triageSpec.PriorCostUsd = $SourceTriage.CostUsd

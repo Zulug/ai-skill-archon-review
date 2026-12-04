@@ -19,14 +19,14 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 
 * input: workspace, request, and optional run ID
    * implement: the feature or brief
-   * continue: the previous run ID, and the corrections
+   * continue: the previous run ID and the corrections, with the outcome, key, votes, and evidence checks for each conditional fix
    * review only: optional feature brief
    * [ID] `FEATURE_REVIEW_IMPLEMENTER_PERMISSIONS=full-access` gives the implementer full access for implementation and correction rounds
 * output: one result
    * status: `findings_ready`, `implementer_blocked`, or `failed` with the cause
-   * implementer: status, summary, assumptions, questions
-   * `Findings`: one entry per open issue, with its key, source IDs, current location, evidence, impact, proposed fix, median priority, votes, assessments, status, triage note, and suspected false-positive flag
-   * `Resolved`: issues triage verified as resolved, with the same fields
+   * implementer: status, summary, assumptions, questions, and evidence results by issue key
+   * `Findings`: one entry per open issue, with its key, source IDs, current location, evidence, impact, proposed fix, median priority, votes, assessments, status, triage note, and suspected false-positive flag. `Outcome` is `fix`, `fix_if_evidence_found`, or `not_fixed`. Conditional fixes include `EvidenceChecks`.
+   * `Resolved`: issues triage verified as resolved, with source votes and assessments
 
 ## Flow
 
@@ -57,14 +57,16 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 
 * reads `models.yaml` for `@implementer`, `@reviewer-a`, `@reviewer-b`, and `@triage`
 * `implement` (fresh session) or `continue` (resumes the implementer's own session with the corrections)
+* for a conditional correction, the implementer checks each entry in `EvidenceChecks` before editing. A needs-evidence vote counts at its priority only if its check is listed and the evidence is found. Other needs-evidence votes count as dispute. The implementer fixes the issue if the resulting median meets the fix threshold. It records `found` or `not_found` by issue key and describes what it checked and found for each entry.
 * [ID] defaults to `workspace-write` for the Codex implementer and `acceptEdits` for the Claude implementer
 * [ID] with full access enabled, uses `danger-full-access` for the Codex implementer and `bypassPermissions` for the Claude implementer
 * [ID] records the selected implementer policy in the step binding
 * [ID] a reviewer can run Gemini through Antigravity CLI (provider `agy`). It runs in agy's auto mode inside its terminal sandbox. Permission rules deny the file-writing tool, MCP tools, and web access. Commands are not restricted, so the read-only prompt keeps them from writing. The implementer and triage use Codex or Claude
 * if the implementer returns `blocked`, stops; no reviews
 * `review_a` and `review_b` in parallel, read-only. Each starts fresh on the first review and resumes its own session on correction rounds. Each checks the full current change. On continue, feature-review supplies the earlier open issues and the fixes from the corrections. Reviewers check each fix and report a listed open issue again only if the change makes it worse or they have new evidence.
-* `cross_check_a` and `cross_check_b` in parallel: each resumes its own reviewer session with the peer's findings and gives a verdict (`confirmed`, `disputed`, `needs_evidence`) and priority
+* `cross_check_a` and `cross_check_b` in parallel: each resumes its own reviewer session with the peer's findings and gives a verdict (`confirmed`, `disputed`, `needs_evidence`) and priority. A `needs_evidence` assessment gives the evidence to check and both proposed resolutions. Its priority applies when the evidence is found.
 * `triage` starts after both cross-checks. It uses `@triage` and reads the current change, both reviews, both cross-checks, and any corrections. It merges duplicates and re-checks earlier open issues against the code.
+* triage re-checks the implementer's `not_found` results against the code. When it agrees that the fix threshold was missed and the issue has no current findings, it resolves the issue. The `TriageNote` says which listed checks found their evidence and which did not. Reviewers can raise the issue again with new evidence.
 * Triage is read-only. Implementation and review-only runs start a new triage session. Continue resumes triage with the recorded provider, model, effort, and schema. If the preceding review round has no usable triage session, a fresh session receives earlier issues from the reports. A resumed session also receives these issues when its previous output was rejected.
 * Reviewers, cross-checkers, and triage avoid background or long-running commands. If a check would take longer, they say in the evidence what still needs to be measured.
 * [ID] sets `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` for every Claude step to disable background tasks, including auto-backgrounding of timed-out Bash commands in print mode.
@@ -81,8 +83,10 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 
 * reads the transcript
 * returns the implementer's answer, open and resolved issues, missing review outputs, and problems
-* computes priority from all recorded source votes. Votes rank P0 > P1 > P2 > P3 > dispute = needs_evidence. An even count uses the lower middle vote. A tie between dispute and needs_evidence yields dispute.
-* copies votes and assessments from the source records, including earlier transcripts in the continuation history
+* computes optimistic and pessimistic medians from all source votes. The optimistic median counts `needs_evidence:<Px>` at `Px`. The pessimistic median ranks it with dispute, below P3, and favors dispute in a tie. Both medians use the lower middle vote for an even count.
+* sets `Outcome` to `fix` when the pessimistic median is P0–P2, `fix_if_evidence_found` when only the optimistic median is P0–P2, and `not_fixed` otherwise. `Priority` is the pessimistic median, or the optimistic median for conditional fixes. A missing assessment leaves priority unknown and yields `not_fixed`.
+* lists a check in `EvidenceChecks` if finding its evidence can bring the median to P0–P2 for at least one combination of results from the other checks. This includes checks that can substitute for each other. All votes retain their recorded priorities.
+* copies votes and assessments from the source records, including earlier transcripts in the continuation history. Continue qualifies the source IDs on earlier issues and their evidence checks with the original run ID.
 * lists missing or invalid triage output under `Problems` and returns the current source findings individually in the same report shape
 * checks that triage includes the current findings and earlier open sources. A `new` issue uses only current sources. A `still_open` issue needs a previous open source. A `resolved` issue needs a previous open source and cannot include a current source. Triage uses a previously resolved source for a `regressed` issue. The report checks for an earlier source outside the previous open issues.
 * keeps a re-reported open issue `still_open` with its votes. If triage verifies that the fix covers the current finding, it records the reason and evidence in `SuspectedFalsePositive`.

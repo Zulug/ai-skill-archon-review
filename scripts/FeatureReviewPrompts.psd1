@@ -22,6 +22,20 @@ current workspace, and these corrections are needed:
 
 {0}
 
+Verify every check listed in EvidenceChecks for each correction with Outcome
+fix_if_evidence_found before editing for that issue. Use the listed proposed resolutions
+for either result. If an earlier assessment lacks EvidenceToCheck, use its rationale if it
+identifies a specific check. Keep regular votes as recorded. Count a needs_evidence vote at
+its recorded priority only if EvidenceChecks lists its check and you find the requested
+evidence. Count all other needs_evidence votes as dispute. Fix the issue when the lower-middle
+vote is P0-P2, using the resolutions for the evidence you found. Otherwise leave the code
+unchanged for that issue.
+In evidence_results, give one entry per conditional issue using its exact Key. Use found when
+the evidence supports the fix and not_found otherwise, including when you find only part of
+the evidence and the vote stays below P2. For every listed check, say what you checked and
+whether you found the evidence. If there are no conditional issues, return an empty
+evidence_results array.
+
 The rules of your original request still apply. Nobody can answer questions while you work.
 Return status blocked only when a correction has several reasonable readings that lead to
 materially different changes and the code, instruction files, and guidelines do not settle
@@ -40,6 +54,7 @@ Keep debug code, temporary files, and incidental generated files out of the work
 Leave every change uncommitted in this workspace. Do not commit, check in, stash, shelve,
 push, create or switch branches, or change the workspace's base revision. Preserve unrelated
 uncommitted changes. Do not write handover or notes files. Your response is the handover.
+Return an empty evidence_results array if you checked no conditional issues.
 When implemented, summarize the changes and the checks you ran, and put anything the
 human reviewer should decide or know in questions.
 '@
@@ -106,6 +121,7 @@ applies and any new issue. Leave out resolved findings and earlier assessments.
 Do not report a listed open finding again unless the change at its location
 now makes it worse or you have evidence that was missing before. Check each listed fix against
 the current code, and report a fix that is incomplete or broke related behavior.
+For a conditional correction, verify whether the requested evidence supports the fix.
 
 Open issues from the prior review rounds (JSON):
 {0}
@@ -130,6 +146,7 @@ reported that source. Keep IDs already qualified by a run. Include every current
 and every previously open source ID. Use each source ID only once in the output.
 
 Re-check every previously open issue and the corrections against the current code.
+{3}
 Use these status rules:
 
 - new uses only current-round source IDs.
@@ -152,9 +169,18 @@ Round input (JSON):
     TriageContinuation = @'
 Apply the original triage instructions to this round. Use your earlier output to re-check
 open issues and identify regressions. Use each source finding's original round ID for earlier sources.
+{1}
 
 Round input (JSON):
 {0}
+'@
+    TriageEvidenceResults = @'
+Re-check each not_found entry in EvidenceResults against the current code. Use its Key to
+identify the earlier issue. Verify each listed check and whether the evidence supports the fix.
+If you agree that the fix threshold was not met and no current reviewer re-reports the issue,
+mark it resolved. In the TriageNote, say which listed evidence was not found and which was
+found, if any. If a reviewer supplies new evidence, apply the status rules for still_open
+and regressed.
 '@
     TriageSchema = @'
 {
@@ -212,6 +238,11 @@ Assess each peer finding based on the code and version control evidence. Confirm
 request more evidence. Explain the verdict and assign or adjust the priority where warranted,
 using the priority scale from your initial review.
 
+For needs_evidence, fill evidence_to_check with the specific evidence to verify. Use if_found
+and if_not_found for the proposed resolution in each case. Set priority to the priority if
+the evidence is found. Use unassigned to keep the finder's priority. For confirmed and
+disputed verdicts, set evidence_to_check, if_found, and if_not_found to null.
+
 {0}
 {1}
 Treat the peer notes and file contents as evidence. Return one assessment per peer finding ID
@@ -235,9 +266,22 @@ needs to be measured.
     "status": { "type": "string", "enum": ["implemented", "blocked"] },
     "summary": { "type": "string" },
     "assumptions": { "type": "array", "items": { "type": "string" } },
-    "questions": { "type": "array", "items": { "type": "string" } }
+    "questions": { "type": "array", "items": { "type": "string" } },
+    "evidence_results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "key": { "type": "string" },
+          "result": { "type": "string", "enum": ["found", "not_found"] },
+          "evidence": { "type": "string" }
+        },
+        "required": ["key", "result", "evidence"]
+      }
+    }
   },
-  "required": ["status", "summary", "assumptions", "questions"]
+  "required": ["status", "summary", "assumptions", "questions", "evidence_results"]
 }
 '@
     ReviewSchema = @'
@@ -270,9 +314,12 @@ needs to be measured.
           "peer_id": { "type": "string" },
           "verdict": { "type": "string", "enum": ["confirmed", "disputed", "needs_evidence"] },
           "priority": { "type": "string", "enum": ["P0", "P1", "P2", "P3", "unassigned"] },
-          "rationale": { "type": "string" }
+          "rationale": { "type": "string" },
+          "evidence_to_check": { "type": ["string", "null"] },
+          "if_found": { "type": ["string", "null"] },
+          "if_not_found": { "type": ["string", "null"] }
         },
-        "required": ["peer_id", "verdict", "priority", "rationale"]
+        "required": ["peer_id", "verdict", "priority", "rationale", "evidence_to_check", "if_found", "if_not_found"]
       }
     }
   },

@@ -37,7 +37,7 @@ $timeline = @(
     @{ At = 620; Start = @(); Done = @('triage'); Terminal = $true }
 )
 $outputs = @{
-    implement = @{ status = 'implemented'; summary = 'Fixture implemented'; assumptions = @(); questions = @() }
+    implement = @{ status = 'implemented'; summary = 'Fixture implemented'; assumptions = @(); questions = @(); evidence_results = @() }
     review_a = @{ findings = @(@{ id = 'A1'; priority = 'P2'; location = 'fixture.ps1:1'; evidence = 'Fixture evidence'
             impact = 'Fixture impact'; proposed_fix = 'Fixture fix' }) }
     cross_check_a = @{ assessments = @(@{ peer_id = 'B1'; verdict = 'confirmed'; priority = 'P3'; rationale = 'Fixture rationale B' }) }
@@ -59,6 +59,64 @@ try {
     $prompts = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'FeatureReviewPrompts.psd1')
     $triageJson = ConvertTo-Json -InputObject $outputs.triage -Depth 10
     Assert-True (Test-Json -Json $triageJson -Schema $prompts.TriageSchema) 'The merged issue fails the triage schema.'
+
+    # Test vote pools that the current two-reviewer transcripts cannot produce.
+    $reportAst = [System.Management.Automation.Language.Parser]::ParseFile($getReport, [ref]$null, [ref]$null)
+    foreach ($definition in $reportAst.FindAll({
+        $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+            $args[0].Name -in @('Get-MedianPriority', 'Get-FindingDecision', 'Get-ConditionalEvidenceChecks', 'ConvertTo-ReportFinding')
+    }, $false)) {
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+    $voteCases = @(
+        @{ Votes = 'P1', 'P2'; Outcome = 'fix'; Priority = 'P2' }
+        @{ Votes = 'P1', 'needs_evidence:P1'; Outcome = 'fix_if_evidence_found'; Priority = 'P1' }
+        @{ Votes = 'P1', 'needs_evidence:P3'; Outcome = 'not_fixed'; Priority = 'needs_evidence' }
+        @{ Votes = 'needs_evidence:P1', 'needs_evidence:P2'; Outcome = 'fix_if_evidence_found'; Priority = 'P2' }
+        @{ Votes = 'needs_evidence:P1', 'needs_evidence:P3'; Outcome = 'not_fixed'; Priority = 'needs_evidence' }
+        @{ Votes = 'P1', 'P2', 'needs_evidence:P1'; Outcome = 'fix'; Priority = 'P2' }
+        @{ Votes = 'P1', 'needs_evidence:P2', 'P3'; Outcome = 'fix_if_evidence_found'; Priority = 'P2' }
+        @{ Votes = 'P1', 'P1', 'P3'; Outcome = 'fix'; Priority = 'P1' }
+        @{ Votes = 'needs_evidence:P2', 'needs_evidence:P2', 'P3'; Outcome = 'fix_if_evidence_found'; Priority = 'P2' }
+    )
+    foreach ($case in $voteCases) {
+        $decision = Get-FindingDecision $case.Votes
+        Assert-True ($decision.Outcome -ceq $case.Outcome -and $decision.Priority -ceq $case.Priority) (
+            "Vote pool $($case.Votes -join ', ') returned $($decision.Outcome) at $($decision.Priority)."
+        )
+    }
+
+    $sources = @(
+        [pscustomobject]@{
+            Id = 'a/A1'
+            Votes = @('P1', 'needs_evidence:P2')
+            Assessments = @([pscustomobject]@{ Reviewer = 'cross_check_b'; Verdict = 'needs_evidence'; Priority = 'P2' })
+        }
+        [pscustomobject]@{
+            Id = 'b/B1'
+            Votes = @('P2', 'needs_evidence:P3')
+            Assessments = @([pscustomobject]@{ Reviewer = 'cross_check_a'; Verdict = 'needs_evidence'; Priority = 'P3' })
+        }
+    )
+    $threeVotes = 'P1', 'needs_evidence:P2', 'needs_evidence:P3'
+    $decision = Get-FindingDecision $threeVotes
+    $checks = @(Get-ConditionalEvidenceChecks $sources)
+    Assert-True ($decision.Outcome -ceq 'fix_if_evidence_found' -and $decision.Priority -ceq 'P2' -and
+        $checks.Count -eq 1 -and $checks[0].Priority -ceq 'P2' -and
+        $checks[0].Reviewer -ceq 'cross_check_b') 'Only the P2 evidence check should be needed.'
+    $fixtureIssue = @{ Key = 'needed_only'; SourceIds = @('a/A1', 'b/B1'); Status = 'new' }
+    $finding = ConvertTo-ReportFinding $fixtureIssue $sources
+    Assert-True ($finding.Outcome -ceq 'fix_if_evidence_found' -and $finding.Priority -ceq 'P2' -and
+        $finding.EvidenceChecks.Count -eq 1 -and $finding.EvidenceChecks[0].Priority -ceq 'P2' -and
+        ($finding.Votes -join ',') -ceq 'P1,needs_evidence:P2,P2,needs_evidence:P3') 'The report lost a vote or included an unneeded check.'
+    $sources[0].Votes[0] = 'P2'
+    $sources[1].Votes = @('P1', 'needs_evidence:P1')
+    $sources[1].Assessments[0].Priority = 'P1'
+    $finding = ConvertTo-ReportFinding $fixtureIssue $sources
+    Assert-True ($finding.Outcome -ceq 'fix_if_evidence_found' -and $finding.Priority -ceq 'P2' -and
+        ($finding.Votes -join ',') -ceq 'P2,needs_evidence:P2,P1,needs_evidence:P1' -and
+        $finding.EvidenceChecks.Count -eq 2 -and
+        ($finding.EvidenceChecks.Priority -join ',') -ceq 'P2,P1') 'Both checks should be kept when either can make the issue fixable.'
 
     $claudeSession = [guid]::NewGuid().ToString()
     $firstResult = @{
@@ -188,6 +246,15 @@ try {
         b = @{ binding = @{ provider = 'claude'; model = @{ requested = 'fixture-b' }; effort = 'low' } }
     }
     $sessions = @{ a = [guid]::NewGuid().ToString('D'); b = [guid]::NewGuid().ToString('D') }
+    $needsEvidence = @{
+        peer_id = 'A1'; verdict = 'needs_evidence'; priority = 'unassigned'; rationale = 'Check all callers.'
+        evidence_to_check = 'A caller passes an empty string.'
+        if_found = 'Handle empty strings before parsing.'
+        if_not_found = 'Keep the parser unchanged.'
+    }
+    $conditionalCheck = @{ findings = @(); assessments = @($needsEvidence) }
+    Assert-True (Test-Json -Json (ConvertTo-Json $conditionalCheck -Depth 10) -Schema $prompts.ReviewSchema) 'The conditional assessment fails the review schema.'
+    $notFound = @{ key = 'old'; result = 'not_found'; evidence = 'Every caller rejects empty strings before parsing.' }
     $sourceTranscript = $null
     foreach ($stage in 'first', 'blocked', 'resumed', 'missing', 'dispute_tie') {
         $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
@@ -197,8 +264,12 @@ try {
         try {
             Write-ReviewRunStart $run $fixtureLaunch
             $status = if ($stage -eq 'blocked') { 'blocked' } else { 'implemented' }
+            $implementOutput = $outputs.implement.Clone()
+            $implementOutput.status = $status
+            if ($stage -eq 'resumed') { $implementOutput.evidence_results = @($notFound) }
+            Assert-True (Test-Json -Json (ConvertTo-Json $implementOutput -Depth 10) -Schema $prompts.ImplementSchema) 'The implementer answer fails the schema.'
             Write-ReviewRunRecord $run 'node_complete' @{
-                step = $mode; output = @{ status = $status; summary = 'Fixture' }
+                step = $mode; output = $implementOutput
                 session_id = $sessions.a; execution = $bindings.a
             }
             if ($stage -ne 'blocked') {
@@ -211,7 +282,7 @@ try {
                 }
                 $reviewBOutput = @{ findings = @() }
                 $checkAOutput = @{ assessments = @() }
-                $checkBOutput = if ($stage -eq 'resumed') {
+                $checkBOutput = if ($stage -eq 'first') { $conditionalCheck } elseif ($stage -eq 'resumed') {
                     @{ assessments = @(@{ peer_id = 'A1'; verdict = 'confirmed'; priority = 'unassigned'; rationale = 'Agrees' }) }
                 } else { $outputs.cross_check_b }
                 if ($stage -in 'missing', 'dispute_tie') {
@@ -219,6 +290,7 @@ try {
                     $checkAOutput = @{ assessments = @(@{ peer_id = 'B1'; verdict = 'needs_evidence'; priority = 'unassigned'; rationale = 'Reproduce it' }) }
                 }
                 if ($stage -eq 'dispute_tie') {
+                    $checkAOutput.assessments[0].priority = 'P3'
                     $checkBOutput = @{ assessments = @(@{ peer_id = 'A1'; verdict = 'disputed'; priority = 'unassigned'; rationale = 'Unreachable' }) }
                 }
                 foreach ($side in 'a', 'b') {
@@ -255,6 +327,7 @@ try {
                         $priorTriage = (Get-ReviewContinuation $sourceTranscript $workspace).SourceTriage
                         $oldIssue.SourceIds = @("$firstRunId/a/A1")
                         $oldIssue.Status = 'resolved'
+                        $oldIssue.TriageNote = "The requested evidence was not found. $($notFound.evidence)"
                         $newIssue = $merged.Clone()
                         $newIssue.Key = 'new'
                         $newIssue.SourceIds = @('a/A1')
@@ -275,7 +348,20 @@ try {
         } finally {
             $lease.Dispose()
         }
-        if ($stage -eq 'blocked') {
+        if ($stage -eq 'first') {
+            $report = & $getReport -Transcript $run.Transcript -Workspace $workspace | ConvertFrom-Json
+            $finding = $report.Findings[0]
+            $check = $finding.EvidenceChecks[0]
+            Assert-True ($finding.Outcome -ceq 'fix_if_evidence_found' -and $finding.Priority -ceq 'P2' -and
+                ($finding.Votes -join ',') -ceq 'P2,needs_evidence:P2' -and $finding.EvidenceChecks.Count -eq 1 -and
+                $check.SourceId -ceq 'a/A1' -and $check.Reviewer -ceq 'cross_check_b' -and $check.Priority -ceq 'P2' -and
+                $check.EvidenceToCheck -ceq $needsEvidence.evidence_to_check -and
+                $check.IfFound -ceq $needsEvidence.if_found -and $check.IfNotFound -ceq $needsEvidence.if_not_found -and
+                $finding.Assessments[0].Priority -ceq 'unassigned' -and
+                $finding.Assessments[0].EvidenceToCheck -ceq $needsEvidence.evidence_to_check -and
+                $finding.Assessments[0].IfFound -ceq $needsEvidence.if_found -and
+                $finding.Assessments[0].IfNotFound -ceq $needsEvidence.if_not_found) 'The conditional issue lost its evidence checks or its source priority.'
+        } elseif ($stage -eq 'blocked') {
             $continuation = Get-ReviewContinuation $run.Transcript $workspace
             Assert-True ($continuation.SourceImplementer.Step -ceq 'continue' -and
                 $continuation.SourceReviewers.a.SessionId -ceq $sessions.a -and
@@ -286,6 +372,7 @@ try {
                 $continuation.SourceTriage.SessionId -ceq $triageSession -and
                 $continuation.SourceTriage.Effort -ceq 'medium' -and
                 $continuation.SourceTriage.Tokens.output -eq 10 -and
+                $continuation.PreviousOpen[0].EvidenceChecks[0].SourceId -ceq "$firstRunId/a/A1" -and
                 $continuation.PreviousOpen[0].SourceIds[0] -ceq "$firstRunId/a/A1") 'A blocked correction lost the prior reviewer sessions or their usage.'
         } elseif ($stage -eq 'resumed') {
             $resolvedTranscript = $run.Transcript
@@ -299,9 +386,16 @@ try {
                 ($report.Findings[0].Votes -join ',') -ceq 'P0,P0' -and
                 $report.Findings[0].Assessments[0].Priority -ceq 'unassigned' -and
                 $report.Resolved.Count -eq 1 -and $report.Resolved[0].Status -ceq 'resolved' -and
-                $report.Resolved[0].Priority -ceq 'P2' -and
-                ($report.Resolved[0].Votes -join ',') -ceq 'P2,P1' -and
+                $report.Resolved[0].Priority -ceq 'needs_evidence' -and
+                !$report.Resolved[0].PSObject.Properties['Outcome'] -and
+                !$report.Resolved[0].PSObject.Properties['EvidenceChecks'] -and
+                ($report.Resolved[0].Votes -join ',') -ceq 'P2,needs_evidence:P2' -and
                 $report.Resolved[0].SourceIds[0] -ceq "$firstRunId/a/A1") 'The correct source votes or resolved list were lost across rounds.'
+            $result = $report.Implementer.EvidenceResults[0]
+            Assert-True ($report.Implementer.EvidenceResults.Count -eq 1 -and $result.Key -ceq $notFound.key -and
+                $result.Result -ceq 'not_found' -and $result.Evidence -ceq $notFound.evidence -and
+                $report.Resolved[0].Key -ceq $result.Key -and
+                $report.Resolved[0].TriageNote -clike 'The requested evidence was not found.*') 'The report lost the evidence result or the matching resolution.'
             $reviewA = $steps | Where-Object Step -eq 'review_a'
             $checkA = $steps | Where-Object Step -eq 'cross_check_a'
             $reviewB = $steps | Where-Object Step -eq 'review_b'
@@ -331,7 +425,8 @@ try {
                 $report.Findings[0].SourceIds[0] -ceq 'a/A1' -and $report.Findings[0].Status -ceq 'new' -and
                 $report.Findings[0].Priority -ceq 'P2' -and $null -eq $report.Findings[0].TriageNote -and
                 $null -eq $report.Findings[0].SuspectedFalsePositive -and
-                $report.Findings[1].Priority -ceq 'needs_evidence') 'A triage failure lost the unmerged result or blocked delivery.'
+                $report.Findings[1].Priority -ceq 'P2' -and
+                $report.Findings[1].Outcome -ceq 'fix_if_evidence_found') 'A triage failure lost the unmerged result or blocked delivery.'
             $continuation = Get-ReviewContinuation $run.Transcript $workspace
             Assert-True (!$continuation.SourceTriage -and $continuation.PreviousOpen.Count -eq 3 -and
                 $continuation.PreviousOpen[0].SourceIds[0] -ceq "$($run.RunId)/a/A1" -and
@@ -339,12 +434,13 @@ try {
         } elseif ($stage -eq 'dispute_tie') {
             $report = & $getReport -Transcript $run.Transcript -Workspace $workspace | ConvertFrom-Json
             Assert-True ($report.Findings.Count -eq 1 -and $report.Findings[0].Priority -ceq 'dispute' -and
-                ($report.Findings[0].Votes -join ',') -ceq 'P2,dispute,P2,needs_evidence') 'The lowest-rank tie did not resolve to dispute.'
+                $report.Findings[0].Outcome -ceq 'not_fixed' -and
+                ($report.Findings[0].Votes -join ',') -ceq 'P2,dispute,P2,needs_evidence:P3') 'The lowest-rank tie did not resolve to dispute.'
         }
         $sourceTranscript = $run.Transcript
     }
 
-    foreach ($scenario in 'current_resolved', 'omitted_current', 'omitted_earlier', 'recurrence_resolved', 'regressed', 'rereported_fix') {
+    foreach ($scenario in 'current_resolved', 'omitted_current', 'omitted_earlier', 'recurrence_resolved', 'regressed', 'rereported_fix', 'carried_conditional', 'partial_evidence') {
         $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
         $fixtureLaunch = $launch.Clone()
         $issue = $merged.Clone()
@@ -353,10 +449,13 @@ try {
         $tokens = $triageTokens
         $priorTriage = $null
         $previousIds = @()
-        if ($scenario -in 'omitted_earlier', 'rereported_fix') {
+        $reviewAOutput = $outputs.review_a
+        $checkBOutput = $outputs.cross_check_b
+        $implementOutput = $outputs.implement
+        if ($scenario -in 'omitted_earlier', 'rereported_fix', 'carried_conditional', 'partial_evidence') {
             $fixtureLaunch.Mode = 'continue'
-            $fixtureLaunch.ContinueFrom = $firstTranscript
-            $prior = Get-ReviewContinuation $firstTranscript $workspace
+            $fixtureLaunch.ContinueFrom = if ($scenario -eq 'partial_evidence') { $carriedTranscript } else { $firstTranscript }
+            $prior = Get-ReviewContinuation $fixtureLaunch.ContinueFrom $workspace
             $priorTriage = $prior.SourceTriage
             $previousIds = @($prior.PreviousOpen | ForEach-Object SourceIds)
             $tokens = @{ input = 120; cacheRead = 65; cacheWrite = 0; output = 13 }
@@ -399,6 +498,31 @@ try {
                     Evidence = 'fixture.ps1:5 checks the input and returns early.'
                 }
             }
+            'carried_conditional' {
+                $issue.Key = 'old'
+                $issue.SourceIds = $previousIds + 'a/A1'
+                $issue.Status = 'still_open'
+                $currentFinding = $outputs.review_a.findings[0].Clone()
+                $currentFinding.priority = 'P3'
+                $reviewAOutput = @{ findings = @($currentFinding) }
+                $currentCheck = $needsEvidence.Clone()
+                $currentCheck.priority = 'P1'
+                $currentCheck.evidence_to_check = 'A caller reads the return value.'
+                $checkBOutput = @{ assessments = @($currentCheck) }
+            }
+            'partial_evidence' {
+                $issue.Key = 'old'
+                $issue.SourceIds = $previousIds
+                $issue.Status = 'resolved'
+                $issue.TriageNote = 'The return value is read. An empty-string caller was not found.'
+                $reviewAOutput = @{ findings = @() }
+                $checkBOutput = @{ assessments = @() }
+                $implementOutput = $outputs.implement.Clone()
+                $implementOutput.evidence_results = @(@{
+                    key = 'old'; result = 'not_found'
+                    evidence = 'At fixture.ps1:4 the caller reads the return value. At fixture.ps1:3 it rejects empty strings.'
+                })
+            }
         }
         $triageOutput = @{ issues = $issues }
         Assert-True (Test-Json -Json (ConvertTo-Json $triageOutput -Depth 10) -Schema $prompts.TriageSchema) 'The triage fixture must pass schema validation.'
@@ -406,16 +530,16 @@ try {
         try {
             Write-ReviewRunStart $run $fixtureLaunch
             Write-ReviewRunRecord $run 'node_complete' @{
-                step = $fixtureLaunch.Mode; output = $outputs.implement
+                step = $fixtureLaunch.Mode; output = $implementOutput
                 execution = $bindings.a; session_id = $sessions.a
             }
-            Write-ReviewRunRecord $run 'node_complete' @{ step = 'review_a'; output = $outputs.review_a }
+            Write-ReviewRunRecord $run 'node_complete' @{ step = 'review_a'; output = $reviewAOutput }
             Write-ReviewRunRecord $run 'node_complete' @{ step = 'review_b'; output = @{ findings = @() } }
             Write-ReviewRunRecord $run 'node_complete' @{
                 step = 'cross_check_a'; output = @{ assessments = @() }; execution = $bindings.a; session_id = $sessions.a
             }
             Write-ReviewRunRecord $run 'node_complete' @{
-                step = 'cross_check_b'; output = $outputs.cross_check_b; execution = $bindings.b; session_id = $sessions.b
+                step = 'cross_check_b'; output = $checkBOutput; execution = $bindings.b; session_id = $sessions.b
             }
             Write-ReviewRunRecord $run 'node_complete' @{
                 step = 'triage'; output = $triageOutput; session_id = $triageSession; duration_ms = 25
@@ -429,12 +553,29 @@ try {
 
         $eventLine = & $watch -RunId $run.RunId -EvidenceRoot $evidence -TimeoutSeconds 1
         $report = Assert-Event $run $eventLine 'findings_ready'
+        if ($scenario -eq 'carried_conditional') {
+            $carriedTranscript = $run.Transcript
+            $finding = $report.Findings[0]
+            Assert-True (!$report.Problems.Count -and $finding.Outcome -ceq 'fix_if_evidence_found' -and
+                $finding.EvidenceChecks.Count -eq 2 -and
+                ($finding.EvidenceChecks.SourceId -join ',') -ceq "$firstRunId/a/A1,a/A1") 'The carried evidence check lost its original source ID.'
+            continue
+        }
+        if ($scenario -eq 'partial_evidence') {
+            Assert-True (!$report.Problems.Count -and !$report.Findings.Count -and $report.Resolved.Count -eq 1 -and
+                ($prior.PreviousOpen[0].EvidenceChecks.SourceId -join ',') -ceq "$firstRunId/a/A1,$($previousIds[1])" -and
+                ($report.Resolved[0].SourceIds -join ',') -ceq ($previousIds -join ',') -and
+                $report.Resolved[0].TriageNote -ceq $issue.TriageNote -and
+                $report.Implementer.EvidenceResults[0].Result -ceq 'not_found' -and
+                $report.Implementer.EvidenceResults[0].Evidence -ceq $implementOutput.evidence_results[0].evidence) 'Partial evidence lost the original sources, the result, or the triage note.'
+            continue
+        }
         if ($scenario -eq 'rereported_fix') {
             $finding = $report.Findings[0]
             Assert-True (!$report.Problems.Count -and !$report.Resolved.Count -and $report.Findings.Count -eq 1 -and
                 $finding.Key -ceq 'old' -and $finding.Status -ceq 'still_open' -and
                 ($finding.SourceIds -join ',') -ceq "$firstRunId/a/A1,a/A1" -and
-                ($finding.Votes -join ',') -ceq 'P2,P1,P2,P1' -and $finding.Priority -ceq 'P2' -and
+                ($finding.Votes -join ',') -ceq 'P2,needs_evidence:P2,P2,P1' -and $finding.Priority -ceq 'P2' -and
                 $finding.SuspectedFalsePositive.Reason -ceq $issue.SuspectedFalsePositive.Reason -and
                 $finding.SuspectedFalsePositive.Evidence -ceq $issue.SuspectedFalsePositive.Evidence) 'Triage lost a re-reported fix, its votes, or its false-positive flag.'
             continue

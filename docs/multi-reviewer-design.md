@@ -10,34 +10,58 @@ reviewers, *2N* with three. *N* also grows, mostly with duplicates.
 
 ## Priority of a finding
 
-A finding's priority is the median of its votes. The finder votes the priority it proposed,
-and each peer votes its cross-check verdict.
+The finder votes its proposed priority. Each peer contributes a cross-check vote.
 
 - A peer that confirms votes its own priority. A confirmation marked `unassigned` votes the
   finder's priority.
-- A peer that disputes or asks for evidence votes `dispute` or `needs_evidence`.
-- Votes rank **P0 > P1 > P2 > P3 > dispute = needs_evidence**.
-- With an even number of votes, the lower of the two middle votes wins.
-- When the median is `dispute` or `needs_evidence`, the report says which. A tie between the
-  two is reported as `dispute`.
-- If a required assessment is missing, the priority is unknown. The report preserves the
-  available votes and identifies the missing verdict.
+- A peer that disputes votes `dispute`.
+- A peer that asks for evidence names what to check and proposes a resolution for each result.
+  Its vote is recorded as `needs_evidence:<Px>`. The priority applies if the evidence is found.
+  `unassigned` uses that source finding's proposed priority.
 
-| Votes | Priority |
-|---|---|
-| P0, P0, P3 | P0 |
-| P1, P2, P3 | P2 |
-| P1, P3, P3 | P3 |
-| P0, P2, dispute | P2 |
-| P0, dispute, dispute | dispute |
-| P0, P0, needs_evidence | P0 |
-| P1 + P2 (two reviewers) | P2 |
-| P1 + P3 (two reviewers) | P3 |
-| P1 + dispute (two reviewers) | dispute |
+The report computes two medians over the same votes. Priorities rank P0 > P1 > P2 > P3 > dispute.
+The optimistic median counts a needs-evidence vote at its recorded priority. The pessimistic
+median ranks it with dispute. When both vote types tie at the median, the report uses `dispute`.
+Both medians use the lower middle vote for an even count.
 
-The fix threshold for an open issue is a median of P0–P2. For a finding with two votes, the
-peer must confirm and both votes must be P0–P2. Priorities of `dispute` and `needs_evidence`
-need the user's decision.
+- If the pessimistic median is P0–P2, the outcome is `fix`.
+- If only the optimistic median is P0–P2, the outcome is `fix_if_evidence_found`. The report
+  gives the optimistic priority and the evidence checks with their proposed resolutions.
+- Otherwise the outcome is `not_fixed`.
+
+The report gives the pessimistic priority for other issues. If a required assessment is
+missing, the report keeps the available votes and leaves priority unknown. The outcome is
+`not_fixed`.
+
+| Votes | Outcome | Priority |
+|---|---|---|
+| P1, P2 | `fix` | P2 |
+| P1, needs_evidence:P1 | `fix_if_evidence_found` | P1 |
+| P1, needs_evidence:P3 | `not_fixed` | needs_evidence |
+| needs_evidence:P1, needs_evidence:P2 | `fix_if_evidence_found` | P2 |
+| needs_evidence:P1, needs_evidence:P3 | `not_fixed` | needs_evidence |
+| P1, P2, needs_evidence:P1 | `fix` | P2 |
+| P1, needs_evidence:P2, P3 | `fix_if_evidence_found` | P2 |
+| P1, P1, P3 | `fix` | P1 |
+| needs_evidence:P2, needs_evidence:P2, P3 | `fix_if_evidence_found` | P2 |
+| P1, needs_evidence:P2, needs_evidence:P3 | `fix_if_evidence_found` | P2 |
+
+For a conditional fix, the report keeps a check if its evidence can bring the median to P0–P2
+for at least one combination of results from the other checks. A P3 vote can never do this.
+Any P0–P2 check can do it if enough other checks succeed to leave the issue one vote short.
+In the last example, the report keeps the P2 check. With P2, needs_evidence:P2, P1, and
+needs_evidence:P1, the report keeps both checks because either one can bring the median to P2
+or higher. Every conditional fix has at least one check. The report retains all votes and
+their priorities.
+
+The implementer verifies the listed checks before editing. A listed vote counts at its priority
+when the evidence is found. All other needs-evidence votes count as dispute. The implementer fixes
+the issue when the resulting median is P0–P2. It reports `not_found` when the median falls below P2
+and records what it checked and found for each listed check.
+
+Triage re-checks a `not_found` result against the code. If it agrees that the median fell below P2
+and the issue has no current findings, it resolves the issue. Its note says which listed evidence
+was missing and which was found. Reviewers can raise the issue again with new evidence.
 
 ## Duplicates
 
@@ -64,7 +88,7 @@ verified as `resolved` appear in `Resolved`.
 If a current reviewer re-reports a previously open issue, triage keeps it `still_open` with
 its votes. When triage verifies that the fix covers the current finding, it sets
 `SuspectedFalsePositive` with the reason and evidence. The flag informs the caller and
-user. The fix rule remains a median of P0–P2 for open issues.
+user. The report still computes the outcome from the source votes.
 
 ## Orchestration changes
 
