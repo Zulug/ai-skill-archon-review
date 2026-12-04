@@ -11,51 +11,25 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ReviewSession.ps1')
-$root = (Get-Item -LiteralPath $Workspace).FullName
-$comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+. (Join-Path $PSScriptRoot 'ReviewRun.ps1')
 
-function Read-ReviewTranscript([string]$Path) {
-    $log = Get-Item -LiteralPath $Path
-    $lines = @(Get-Content -LiteralPath $log.FullName -Encoding UTF8)
-    $start = $null
-    $truncated = $false
-    $events = @(for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ([string]::IsNullOrWhiteSpace($lines[$i])) { continue }
-        try {
-            $event = ConvertFrom-Json -InputObject $lines[$i]
-        } catch {
-            if ($start -and $i -eq $lines.Count - 1) {
-                $truncated = $true
-                break
-            }
-            throw
-        }
-        if (!$start -and $event.type -ceq 'workflow_start') {
-            if ($event.workflow_name -cne 'feature-review' -or $event.runner -cne 'powershell') {
-                throw 'Use the JSONL transcript of a PowerShell feature-review run.'
-            }
-            if ($event.version -ne 1) { throw "Unsupported PowerShell transcript version. Version=$($event.version)" }
-            $start = $event
-        }
-        $event
-    })
-    if (!$start) { throw 'The PowerShell transcript has no run start record.' }
-    $runId = [guid]::Empty
-    if (![guid]::TryParse($start.workflow_id, [ref]$runId)) { throw 'The run ID is missing or invalid.' }
-    if (![string]::Equals($root, $start.workspace, $comparison)) {
-        throw "The run belongs to a different workspace. Workspace=$($start.workspace)"
-    }
-    @{
-        Path = $log.FullName; Start = $start; RunId = $runId.ToString('D'); Events = $events; Truncated = $truncated
-        ReviewerLetters = @(if ($null -eq $start.reviewers) { 'a', 'b' } else { $start.reviewers })
+$current = Read-ReviewRoundTranscript $Transcript $Workspace
+$start = $current.Start
+$events = $current.RoundEvents
+$last = $current.Events | Select-Object -Last 1
+$done = if ($last.type -eq 'workflow_complete') { $last }
+$paused = $last.type -eq 'workflow_paused'
+$stepOrder = @{}
+foreach ($event in $events) {
+    if ($event.type -in 'node_start', 'node_complete' -and !$stepOrder.ContainsKey($event.step)) {
+        $stepOrder[$event.step] = $stepOrder.Count
     }
 }
-
-$current = Read-ReviewTranscript $Transcript
-$start = $current.Start
-$events = $current.Events
-$done = $events | Where-Object type -eq 'workflow_complete' | Select-Object -Last 1
-$failures = @($events | Where-Object type -eq 'node_failed')
+$completedNodes = @($events | Where-Object type -eq 'node_complete' | Sort-Object { $stepOrder[$_.step] })
+$completedSteps = @($completedNodes | ForEach-Object step)
+$failures = @($events | Where-Object {
+    $_.type -eq 'node_failed' -and ($_.workflow_id -eq $current.RunId -or $_.step -notin $completedSteps)
+})
 
 # Providers bill each kind of token at its own rate, so the report keeps them apart and gives no
 # combined input figure. The raw input count includes cache reads and cache writes; uncached
@@ -91,7 +65,6 @@ foreach ($side in $reviewerLetters) {
 }
 $outputs = @{}
 $nodesByStep = @{}
-$completedNodes = @($events | Where-Object type -eq 'node_complete')
 foreach ($node in $completedNodes) {
     $nodesByStep[$node.step] = $node
     if ($node.output) { $outputs[$node.step] = $node.output }
@@ -247,16 +220,16 @@ function Get-TriagedFindings($Issues, $CurrentSources, $PreviousOpenSourceIds) {
     [void]$seen.Add($current.RunId)
     $path = $start.continue_from
     while ($neededRuns.Count -and $path) {
-        $earlier = Read-ReviewTranscript $path
+        $earlier = Read-ReviewRoundTranscript $path $Workspace
         if (!$seen.Add($earlier.RunId)) { throw "The continuation history repeats a run. RunId=$($earlier.RunId)" }
-        if ($neededRuns.Remove($earlier.RunId)) {
+        if ($neededRuns.Remove($earlier.RoundId)) {
             $earlierOutputs = @{}
-            foreach ($node in $earlier.Events) {
+            foreach ($node in $earlier.RoundEvents) {
                 if ($node.type -ceq 'node_complete') { $earlierOutputs[$node.step] = $node.output }
             }
             $earlierGroups = Get-AssessmentGroups $earlierOutputs $earlier.ReviewerLetters
             foreach ($source in Get-SourceFindings $earlierOutputs $earlier.ReviewerLetters $earlierGroups) {
-                $source.Id = "$($earlier.RunId)/$($source.Id)"
+                $source.Id = "$($earlier.RoundId)/$($source.Id)"
                 $sources.Add($source.Id, $source)
             }
         }
@@ -322,16 +295,20 @@ $steps = @(foreach ($node in $completedNodes) {
 # Subtract the session's earlier turns so each resumed step shows its own usage.
 $problems = [Collections.Generic.List[string]]::new()
 if ($current.Truncated) { $problems.Add('The final transcript record is incomplete. The report uses the complete records.') }
-foreach ($failure in $failures) {
+foreach ($problem in $events | Where-Object type -eq 'workspace_changed') { $problems.Add($problem.message) }
+$currentFailureProblems = @(foreach ($failure in $failures) {
     $class = if ($failure.reason) { $failure.reason } else { 'interrupted' }
-    $problems.Add("$($failure.step): ${class}: $($failure.message)")
-}
-if (!$done -and !$failures.Count -and !$current.Truncated) {
-    $failure = $events | Where-Object type -eq 'workflow_failed' | Select-Object -Last 1
-    if ($failure.Reason) {
-        $problems.Add("$($failure.Reason.Step): $($failure.Reason.Class): $($failure.Reason.Message)")
-    } elseif ($failure) { $problems.Add($failure.message) }
-    else { $problems.Add('The run has no completion event yet.') }
+    $problem = "$($failure.step): ${class}: $($failure.message)"
+    $problems.Add($problem)
+    if ($failure.workflow_id -eq $current.RunId) { $problem }
+})
+if ($last.type -eq 'workflow_failed') {
+    $problem = if ($last.Reason) {
+        "$($last.Reason.Step): $($last.Reason.Class): $($last.Reason.Message)"
+    } else { $last.message }
+    if ($problem -and $problem -cnotin $currentFailureProblems) { $problems.Add($problem) }
+} elseif (!$done -and !$paused -and !$currentFailureProblems.Count -and !$current.Truncated) {
+    $problems.Add('The run has no completion event yet.')
 }
 $assessmentGroups = Get-AssessmentGroups $outputs $reviewerLetters
 $currentSources = @(Get-SourceFindings $outputs $reviewerLetters $assessmentGroups)
@@ -352,7 +329,7 @@ if ($outputs.triage -and $null -ne $outputs.triage.issues) {
 if (!$triageAvailable) {
     $findings = @(foreach ($source in $currentSources) {
         $issue = @{
-            Key = "$($current.RunId)/$($source.Id)"; SourceIds = @($source.Id); Status = 'new'
+            Key = "$($current.RoundId)/$($source.Id)"; SourceIds = @($source.Id); Status = 'new'
             Location = $source.Location; Evidence = $source.Evidence
             Impact = $source.Impact; ProposedFix = $source.ProposedFix
         }
@@ -411,7 +388,7 @@ foreach ($step in $steps) {
         Set-ResumedTurnUsage $step (Read-TokenUsage $review.tokens) $review.cost_usd $reviewStep
     } elseif ($step.Step -eq 'continue') {
         Set-ResumedTurnUsage $step (Read-TokenUsage $node.prior_tokens) $node.prior_cost_usd 'the earlier implementer turns'
-    } elseif ($step.Step -eq 'triage' -and ($node.resume_session_id -or $node.prior_tokens -or $null -ne $node.prior_cost_usd)) {
+    } elseif ($step.Step -eq 'triage' -and !$node.retry_started_session -and ($node.resume_session_id -or $node.prior_tokens -or $null -ne $node.prior_cost_usd)) {
         Set-ResumedTurnUsage $step (Read-TokenUsage $node.prior_tokens) $node.prior_cost_usd 'the earlier triage turns'
     } elseif ($step.Step -like 'review_*' -and ($node.prior_tokens -or $null -ne $node.prior_cost_usd)) {
         Set-ResumedTurnUsage $step (Read-TokenUsage $node.prior_tokens) $node.prior_cost_usd 'the earlier reviewer turns'
@@ -505,15 +482,12 @@ if ($implementNode) {
     if ($implementer.SessionId -and $implementer.Status -ne 'blocked') {
         # The user pastes the command into their own shell: PowerShell on Windows, a POSIX shell elsewhere.
         $shell = if ($IsWindows) { 'powershell' } else { 'bash' }
-        function Format-ShellLiteral([string]$Value) {
-            if ($IsWindows) { "'" + $Value.Replace("'", "''") + "'" } else { "'" + $Value.Replace("'", "'\''") + "'" }
-        }
-        $quotedRoot = Format-ShellLiteral $root
+        $quotedRoot = Format-ReviewShellLiteral $start.workspace
         if ($implementer.Provider -eq 'codex') {
             $codexPath = Get-CodexExecutable
             if (!$codexPath) { $codexPath = 'codex' }
             $call = if ($IsWindows) { '& ' } else { '' }
-            $command = "$call$(Format-ShellLiteral $codexPath) resume $($implementer.SessionId) -C $quotedRoot -s read-only"
+            $command = "$call$(Format-ReviewShellLiteral $codexPath) resume $($implementer.SessionId) -C $quotedRoot -s read-only"
             if ($implementer.Model) { $command += " -m $($implementer.Model)" }
             if ($implementer.Effort) { $command += " -c model_reasoning_effort=$($implementer.Effort)" }
         } elseif ($implementer.Provider -eq 'claude') {
@@ -523,7 +497,7 @@ if ($implementNode) {
             $claudePath = Get-ClaudeExecutable
             if ($claudePath) {
                 $call = if ($IsWindows) { '& ' } else { '' }
-                $claude = "$call$(Format-ShellLiteral $claudePath)"
+                $claude = "$call$(Format-ReviewShellLiteral $claudePath)"
             }
             $command = "$cd $claude --resume $($implementer.SessionId) --permission-mode plan"
             if ($implementer.Model) { $command += " --model $($implementer.Model)" }
@@ -550,10 +524,21 @@ if (!$done -or $missingOutputs.Count) {
     }
 }
 
+$wallSeconds = if ($done) {
+    $elapsed = 0.0
+    foreach ($event in $events) {
+        if ($event.type -eq 'workflow_start') { $segmentStart = [datetimeoffset]$event.ts }
+        elseif ($event.type -in 'workflow_paused', 'workflow_complete') {
+            $elapsed += (([datetimeoffset]$event.ts) - $segmentStart).TotalSeconds
+        }
+    }
+    [math]::Round($elapsed, 3)
+}
+
 $report = [ordered]@{
     RunId = $start.workflow_id
     Completed = [bool]$done
-    WallSeconds = $(if ($done) { [math]::Round((([datetimeoffset]$done.ts) - ([datetimeoffset]$start.ts)).TotalSeconds, 3) })
+    WallSeconds = $wallSeconds
     Tokens = $tokenTotals
     RecordedUsd = $recordedUsd
     MissingCostSteps = @($steps | Where-Object { $null -eq $_.RecordedUsd } | ForEach-Object Step)
@@ -572,6 +557,7 @@ $report = [ordered]@{
 }
 if ($IncludeContinuation) {
     $report.ContinueFrom = $start.continue_from
+    $report.RoundId = $current.RoundId
     $report.ReviewerLetters = $reviewerLetters
     $report.ReviewerModels = $start.reviewer_models
     $report.ReviewerSessions = [ordered]@{}

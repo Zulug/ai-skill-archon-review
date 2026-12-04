@@ -23,7 +23,7 @@ function Assert-Event($Run, $Lines, [string]$Type) {
     Assert-True ($event.RunId -ceq $Run.RunId -and $event.EventId -ceq "$($Run.RunId)/terminal" -and
         $event.Type -ceq $Type -and $event.Transcript -ceq $Run.Transcript) "Unexpected event: $Lines"
     Assert-True ((Get-Content -LiteralPath $Run.Terminal -Raw).TrimEnd() -ceq $Lines) 'The event must be persisted before delivery.'
-    if ($Type -eq 'failed') {
+    if ($Type -in 'failed', 'paused') {
         Assert-True ($event.Reason.Class -and $event.Reason.Step -and $event.Recoverable -and $event.NextAction) 'The event is missing its failure outcome.'
     } else {
         Assert-True (!$event.PSObject.Properties['Reason'] -and !$event.PSObject.Properties['Recoverable'] -and
@@ -38,15 +38,20 @@ function Test-ReviewerPipeline {
     $fixtureScripts = Join-Path $fixtureRoot 'scripts'
     [void][IO.Directory]::CreateDirectory($fixtureScripts)
     try {
-        foreach ($file in 'ReviewRun.ps1', 'ReviewSession.ps1', 'FeatureReviewPrompts.psd1') {
+        foreach ($file in 'ReviewRun.ps1', 'ReviewSession.ps1', 'FeatureReviewPrompts.psd1', 'Get-ReviewRunReport.ps1') {
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $fixtureScripts
         }
+        foreach ($file in 'Invoke-FeatureReview.ps1', 'prices.json') {
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../$file") -Destination $fixtureRoot
+        }
+        $fixtureLauncher = Join-Path $fixtureRoot 'Invoke-FeatureReview.ps1'
         $pipelinePath = Join-Path $PSScriptRoot 'Invoke-ReviewPipeline.ps1'
         $ast = [System.Management.Automation.Language.Parser]::ParseFile($pipelinePath, [ref]$null, [ref]$null)
         $mockProviderCalls = {
             function Resolve-ReviewExecutable([string]$Provider) { "fixture-$Provider" }
 
             function Import-PowerShellDataFile([string]$LiteralPath) {
+                if ($fixtureScenario -eq 'resume_setup') { throw 'Fixture resume setup failed.' }
                 $data = Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath $LiteralPath
                 if ($fixtureScenario -eq 'review_setup') { $data.Review = '{99}' }
                 if ($fixtureScenario -eq 'cross_check_setup') { $data.CrossCheck = '{99}' }
@@ -58,97 +63,123 @@ function Test-ReviewerPipeline {
                 $data
             }
 
-            function Invoke-ReviewSteps([hashtable[]]$Specs, [switch]$Optional) {
-                $Run.ProviderStarted = $true
-                $results = @{}
-                $phase = $Specs[0].Id -creplace '_[a-z]$', ''
-                if ($phase -cin 'review', 'cross_check') {
-                    $expected = @($fixtureLetters | ForEach-Object { "${phase}_$_" })
-                    Assert-True (($Specs.Id -join ',') -ceq ($expected -join ',')) "Incorrect $phase batch."
+            function Start-ReviewStep([hashtable]$Spec) {
+                Write-ReviewRunRecord $Run 'node_start' @{ step = $Spec.Id }
+                @{ Spec = $Spec; Completion = [Threading.Tasks.Task]::CompletedTask }
+            }
+
+            function Receive-ReviewStep($Step) {
+                $spec = $Step.Spec
+                $phase = $spec.Id -creplace '_[a-z]$', ''
+                $side = $spec.Id[-1].ToString()
+                $sessionId = if ($spec.SessionId -ne [guid]::Empty) { $spec.SessionId }
+                    elseif ($stableSessions) { $stableSessions[$spec.Id] }
+                    else { [guid]::NewGuid() }
+                if ($pauseAt -eq $spec.Id) {
+                    $request = & $suspend -RunId $Run.RunId -EvidenceRoot $evidence | ConvertFrom-Json
+                    $repeat = & $suspend -RunId $Run.RunId -EvidenceRoot $evidence | ConvertFrom-Json
+                    Assert-True ($request.RunId -eq $Run.RunId -and $request.Result -eq 'requested' -and
+                        $repeat.Result -eq 'already_requested') 'The pause request was not idempotent.'
                 }
-                foreach ($spec in $Specs) {
-                    $side = $spec.Id[-1].ToString()
-                    $sessionId = if ($spec.SessionId -eq [guid]::Empty) { [guid]::NewGuid() } else { $spec.SessionId }
-                    $result = switch ($phase) {
-                        { $_ -in 'implement', 'continue' } { $outputs.implement }
-                        'review' {
-                            if ($Mode -eq 'continue') {
-                                $binding = $originalSessions.$side
-                                Assert-True ($spec.Provider -ceq $binding.Provider -and $spec.Model -ceq $binding.Model -and
-                                    $spec.Effort -ceq $binding.Effort -and $spec.SessionId -eq [guid]$binding.SessionId) "review_$side lost its recorded binding or session."
-                            } else {
-                                Assert-True ($spec.SessionId -eq [guid]::Empty) "review_$side should start fresh."
-                            }
-                            $fixtureSessions[$side] = $sessionId
-                            $finding = $outputs.review_a.findings[0].Clone()
-                            $finding.id = 'F1'
-                            if ($side -eq 'c') { $finding.priority = 'P1' }
-                            @{ findings = @($finding); assessments = @() }
+                $failureClass = $fixtureFailures[$spec.Id]
+                if ($failureClass) {
+                    $exception = [InvalidOperationException]::new('Fixture provider failure.')
+                    $exception.Data['ReviewFailure'] = @{
+                        reason = $failureClass; message = $exception.Message
+                        resets_at = '2026-12-05T00:00:00+00:00'; limit_window = 'five_hour'
+                        session_id = if ($spec.Id -ne $freshRetry) { $sessionId.ToString('D') }
+                    }
+                    throw $exception
+                }
+                $result = switch ($phase) {
+                    { $_ -in 'implement', 'continue' } { $outputs.implement }
+                    'review' {
+                        if ($Mode -eq 'continue') {
+                            $binding = $originalSessions.$side
+                            Assert-True ($spec.Provider -ceq $binding.Provider -and $spec.Model -ceq $binding.Model -and
+                                $spec.Effort -ceq $binding.Effort -and $spec.SessionId -eq [guid]$binding.SessionId) "review_$side lost its recorded binding or session."
+                        } else {
+                            Assert-True ($spec.SessionId -eq [guid]::Empty -or $spec.Id -eq $retryStep) "review_$side should start fresh."
                         }
-                        'cross_check' {
-                            Assert-True ($spec.SessionId -eq $fixtureSessions[$side]) "$($spec.Id) resumed another reviewer's session."
-                            $others = @($fixtureLetters -cne $side)
-                            $peerFindings = ($spec.Prompt -split 'Peer findings \(JSON\):\s*', 2)[1] | ConvertFrom-Json
-                            $expectedIds = @($others | ForEach-Object { "$_/F1" })
-                            Assert-True (($peerFindings.id -join ',') -ceq ($expectedIds -join ',')) "$($spec.Id) received incorrect peer IDs."
-                            if ($fixtureScenario -eq 'missing' -and $side -eq 'c') { continue }
-                            @{
-                                findings = @()
-                                assessments = @(foreach ($peer in $others) {
-                                    if ($peer -eq 'c' -and $side -eq 'b') {
-                                        $check = $needsEvidence.Clone()
-                                        $check.peer_id = 'c/F1'
-                                        $check.priority = 'P2'
-                                        $check
-                                    } else {
-                                        @{ peer_id = "$peer/F1"; verdict = 'confirmed'; priority = 'P3' }
-                                    }
-                                    if ($fixtureScenario -eq 'invalid' -and $side -eq 'a' -and $peer -eq 'c') {
-                                        @{ peer_id = 'c/F1'; verdict = 'confirmed'; priority = 'P1' }
-                                        @{ peer_id = 'c/F2'; verdict = 'confirmed'; priority = 'P1' }
-                                    }
-                                })
-                            }
-                        }
-                        'triage' {
-                            $roundJson = ($spec.Prompt -split 'Round input \(JSON\):\s*', 2)[1]
-                            $round = $roundJson | ConvertFrom-Json
-                            $required = @($fixtureLetters | ForEach-Object { "$_/F1" }) + @($PreviousOpen | ForEach-Object SourceIds)
-                            Assert-True (($round.RequiredSourceIds -join ',') -ceq ($required -join ',')) 'Triage received incorrect required source IDs.'
-                            foreach ($letter in $fixtureLetters) {
-                                Assert-True ($round."review_$letter".findings.id -ceq 'F1' -and
-                                    ($round.PSObject.Properties.Name -ccontains "cross_check_$letter")) "Triage did not receive both steps for $letter."
-                            }
-                            if ($fixtureScenario -in 'missing', 'invalid', 'fallback') { continue }
-                            @{
-                                issues = @(foreach ($letter in $fixtureLetters) {
-                                    $issue = $merged.Clone()
-                                    $issue.Key = $letter
-                                    $issue.SourceIds = @("$letter/F1")
-                                    if ($Mode -eq 'continue') {
-                                        $issue.Status = 'still_open'
-                                        $issue.SourceIds += "$($originalRun.RunId)/$letter/F1"
-                                    }
-                                    $issue
-                                })
-                            }
+                        $fixtureSessions[$side] = $sessionId
+                        $finding = $outputs.review_a.findings[0].Clone()
+                        $finding.id = 'F1'
+                        if ($side -eq 'c') { $finding.priority = 'P1' }
+                        @{ findings = @($finding); assessments = @() }
+                    }
+                    'cross_check' {
+                        Assert-True ($spec.SessionId -eq $fixtureSessions[$side]) "$($spec.Id) resumed another reviewer's session."
+                        $others = @($fixtureLetters -cne $side)
+                        $peerFindings = ($spec.Prompt -split 'Peer findings \(JSON\):\s*', 2)[1] | ConvertFrom-Json
+                        $expectedIds = @($others | ForEach-Object { "$_/F1" })
+                        Assert-True (($peerFindings.id -join ',') -ceq ($expectedIds -join ',')) "$($spec.Id) received incorrect peer IDs."
+                        if ($fixtureScenario -eq 'missing' -and $side -eq 'c') { return }
+                        @{
+                            findings = @()
+                            assessments = @(foreach ($peer in $others) {
+                                if ($peer -eq 'c' -and $side -eq 'b') {
+                                    $check = $needsEvidence.Clone()
+                                    $check.peer_id = 'c/F1'
+                                    $check.priority = 'P2'
+                                    $check
+                                } else {
+                                    @{ peer_id = "$peer/F1"; verdict = 'confirmed'; priority = 'P3' }
+                                }
+                                if ($fixtureScenario -eq 'invalid' -and $side -eq 'a' -and $peer -eq 'c') {
+                                    @{ peer_id = 'c/F1'; verdict = 'confirmed'; priority = 'P1' }
+                                    @{ peer_id = 'c/F2'; verdict = 'confirmed'; priority = 'P1' }
+                                }
+                            })
                         }
                     }
-                    if ($null -eq $result) { continue }
-                    $record = @{
-                        step = $spec.Id; output = $result; session_id = $sessionId.ToString('D')
-                        execution = @{ binding = @{ provider = $spec.Provider; model = @{ requested = $spec.Model }; effort = $spec.Effort } }
+                    'triage' {
+                        $roundJson = ($spec.Prompt -split 'Round input \(JSON\):\s*', 2)[1]
+                        $round = $roundJson | ConvertFrom-Json
+                        $required = @($fixtureLetters | ForEach-Object { "$_/F1" }) + @($PreviousOpen | ForEach-Object SourceIds)
+                        Assert-True (($round.RequiredSourceIds -join ',') -ceq ($required -join ',')) 'Triage received incorrect required source IDs.'
+                        foreach ($letter in $fixtureLetters) {
+                            Assert-True ($round."review_$letter".findings.id -ceq 'F1' -and
+                                ($round.PSObject.Properties.Name -ccontains "cross_check_$letter")) "Triage did not receive both steps for $letter."
+                        }
+                        if ($fixtureScenario -in 'missing', 'invalid', 'fallback') { return }
+                        @{
+                            issues = @(foreach ($letter in $fixtureLetters) {
+                                $issue = $merged.Clone()
+                                $issue.Key = $letter
+                                $issue.SourceIds = @("$letter/F1")
+                                if ($Mode -eq 'continue') {
+                                    $issue.Status = 'still_open'
+                                    $issue.SourceIds += "$($originalRoundId ?? $originalRun.RunId)/$letter/F1"
+                                }
+                                $issue
+                            })
+                        }
                     }
-                    if ($phase -eq 'triage') { $record.previous_open_source_ids = $spec.PreviousOpenSourceIds }
-                    Write-ReviewRunRecord $Run 'node_complete' $record
-                    $results[$spec.Id] = @{ Result = $result; SessionId = $sessionId }
                 }
-                $results
+                if ($spec.Id -eq $retryStep) {
+                    $expectedSession = if ($spec.Id -eq $freshRetry) { [guid]::Empty } else { $stableSessions[$spec.Id] }
+                    Assert-True ($spec.SessionId -eq $expectedSession) "$($spec.Id) did not retry with its recorded session."
+                }
+                $record = @{
+                    step = $spec.Id; output = $result; session_id = $sessionId.ToString('D')
+                    execution = @{ binding = @{ provider = $spec.Provider; model = @{ requested = $spec.Model }; effort = $spec.Effort } }
+                }
+                if ($stableSessions) {
+                    $record.tokens = @{ input = 100; cacheRead = 50; cacheWrite = 0; output = 40 }
+                    $record.cost_usd = 0.02
+                    $record.retry_started_session = $spec.RetryStartedSession
+                    $record.prior_tokens = $spec.PriorTokens
+                    $record.prior_cost_usd = $spec.PriorCostUsd
+                    if ($spec.SessionId -ne [guid]::Empty) { $record.resume_session_id = $spec.SessionId.ToString('D') }
+                }
+                if ($phase -eq 'triage') { $record.previous_open_source_ids = $spec.PreviousOpenSourceIds }
+                Write-ReviewRunRecord $Run 'node_complete' $record
+                @{ Result = $result; SessionId = $sessionId }
             }
         }
         $definitions = $ast.FindAll({
             $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
-                $args[0].Name -cin 'Resolve-ReviewExecutable', 'Invoke-ReviewSteps'
+                $args[0].Name -cin 'Resolve-ReviewExecutable', 'Start-ReviewStep', 'Receive-ReviewStep'
         }, $false)
         $pipeline = $ast.Extent.Text
         foreach ($definition in $definitions | Sort-Object { $_.Extent.StartOffset } -Descending) {
@@ -168,6 +199,7 @@ function Test-ReviewerPipeline {
         $models.aliases['@triage'] = @{ provider = 'codex'; model = 'fixture-triage'; effort = 'medium' }
         $fixtureLetters = @('a', 'b', 'c')
         $fixtureSessions = @{}
+        $fixtureFailures = @{}
         $promptFailures = @{
             review_setup = @{ Step = 'review_a'; Model = 'fixture-a'; Completed = 0 }
             cross_check_setup = @{ Step = 'cross_check_a'; Model = 'fixture-a'; Completed = 3 }
@@ -294,6 +326,269 @@ function Test-ReviewerPipeline {
                 }
             }
         }
+
+        $sourceRepository = $workspace
+        $workspace = Join-Path $fixtureRoot "O'Brien review workspace"
+        git init --quiet $workspace
+        if ($LASTEXITCODE) { throw 'Could not initialize the pause fixture workspace.' }
+        $workspace = git -C $workspace rev-parse --show-toplevel
+        if ($LASTEXITCODE) { throw 'Could not resolve the pause fixture workspace.' }
+        $workspace = (Get-Item -LiteralPath $workspace).FullName
+        $pendingFile = Join-Path $workspace 'pending-é.txt'
+        [IO.File]::WriteAllText($pendingFile, 'Before')
+        $submodulePath = Join-Path $workspace 'sub module'
+        git clone --quiet --local --shared $sourceRepository $submodulePath
+        if ($LASTEXITCODE) { throw 'Could not clone the submodule fixture.' }
+        $submoduleHead = git -C $submodulePath rev-parse HEAD
+        if ($LASTEXITCODE) { throw 'Could not read the submodule fixture HEAD.' }
+        git -C $workspace update-index --add --cacheinfo "160000,$submoduleHead,sub module"
+        if ($LASTEXITCODE) { throw 'Could not stage the submodule fixture.' }
+        # Seed HEAD in the temporary repo so the gitlink can be removed from its index.
+        $fixtureTree = git -C $workspace write-tree
+        if ($LASTEXITCODE) { throw 'Could not write the submodule fixture tree.' }
+        $fixtureHead = git -C $workspace -c 'user.name=Feature Review Fixture' -c 'user.email=fixture@example.invalid' `
+            -c commit.gpgsign=false commit-tree $fixtureTree -m 'Submodule fixture base'
+        if ($LASTEXITCODE) { throw 'Could not create the submodule fixture base.' }
+        git -C $workspace update-ref --no-deref HEAD $fixtureHead
+        if ($LASTEXITCODE) { throw 'Could not set the submodule fixture base.' }
+        $submoduleFile = Join-Path $submodulePath 'README.md'
+        [IO.File]::AppendAllText($submoduleFile, "`nFirst pending edit.`n")
+
+        $plastic = Join-Path $fixtureRoot 'plastic'
+        [void][IO.Directory]::CreateDirectory((Join-Path $plastic '.plastic'))
+        $plasticFile = Join-Path $plastic 'pending.txt'
+        [IO.File]::WriteAllText($plasticFile, 'Pending content.')
+        & {
+            function Invoke-ReviewWorkspaceCommand($Workspace, $Command, $Arguments) {
+                if ($Arguments -contains '--header') { return "STATUS $loadedChangeset $repository localhost:8084" }
+                $moved = '<Change><Type>MV</Type><Path>moved.txt</Path><OldPath>old.txt</OldPath></Change>'
+                $edited = "<Change><Type>CH</Type><Path>pending.txt</Path><PrintableLastModified>$age</PrintableLastModified></Change>"
+                "<StatusOutput><Changes>$($editedFirst ? ($edited + $moved) : ($moved + $edited))</Changes></StatusOutput>"
+            }
+            $loadedChangeset = 23
+            $repository = 'fixture'
+            $editedFirst = $true
+            $age = '3 minutes ago'
+            $fingerprint = Get-ReviewWorkspaceFingerprint $plastic
+            $editedFirst = $false
+            $age = '2 days ago'
+            Assert-True ((Get-ReviewWorkspaceFingerprint $plastic) -ceq $fingerprint) 'Plastic status age or order changed the fingerprint.'
+            $loadedChangeset = 24
+            Assert-True ((Get-ReviewWorkspaceFingerprint $plastic) -cne $fingerprint) 'Moving the loaded Plastic changeset did not change the fingerprint.'
+            $loadedChangeset = 23
+            $repository = 'another-repo'
+            Assert-True ((Get-ReviewWorkspaceFingerprint $plastic) -cne $fingerprint) 'Changing the Plastic repository did not change the fingerprint.'
+            $repository = 'fixture'
+            [IO.File]::WriteAllText($plasticFile, 'Updated content.')
+            Assert-True ((Get-ReviewWorkspaceFingerprint $plastic) -cne $fingerprint) 'Plastic pending contents did not change the fingerprint.'
+        }
+        $suspend = Join-Path $PSScriptRoot 'Suspend-ReviewRun.ps1'
+        $unknownRun = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        try {
+            & $suspend -RunId $unknownRun.RunId -EvidenceRoot $evidence
+            throw 'Suspend accepted an unknown run.'
+        } catch {
+            Assert-True ($_.Exception.Message -like 'Run directory does not exist.*') 'Suspend returned the wrong error for an unknown run.'
+        }
+
+        $fixtureLetters = @('a', 'b', 'c')
+        $models.aliases.Remove('@reviewer-x1')
+        $models.aliases['@reviewer-b'] = @{ provider = 'claude'; model = 'fixture-b'; effort = 'high' }
+        $models.aliases['@reviewer-c'] = @{ provider = 'agy'; model = 'fixture-c'; effort = 'low' }
+        $modelJson = ConvertTo-Json $models -Depth 6
+        Set-Content -LiteralPath $modelPath -Value $modelJson
+        $steps = @('implement', 'review_a', 'review_b', 'review_c', 'cross_check_a', 'cross_check_b', 'cross_check_c', 'triage')
+        $stableSessions = @{}
+        foreach ($step in $steps) { $stableSessions[$step] = [guid]::NewGuid() }
+        foreach ($letter in $fixtureLetters) { $stableSessions["cross_check_$letter"] = $stableSessions["review_$letter"] }
+        $fixtureScenario = 'baseline'
+        $baseRun = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        $launchArgs = @{ Workspace = $workspace; EvidenceRoot = $evidence }
+        & $fixtureLauncher @launchArgs -Feature 'Fixture' -RunId $baseRun.RunId
+        $verificationProbe = @{ Ran = $false }
+        $baseEvent = & {
+            $syncTranscript = ${function:Sync-ReviewRunTranscript}
+            function Sync-ReviewRunTranscript($Run) {
+                $verificationProbe.Ran = $true
+                Assert-True (![IO.File]::Exists($Run.Terminal)) 'The terminal verification fixture ran after publication.'
+                $request = & $suspend -RunId $Run.RunId -EvidenceRoot $evidence | ConvertFrom-Json
+                Assert-True ($request.Result -eq 'ended' -and ![IO.File]::Exists($Run.PauseRequest)) 'Suspend requested a pause during terminal verification.'
+                & $syncTranscript $Run
+            }
+            Get-ReviewTerminalEvent $baseRun
+        }
+        Assert-True $verificationProbe.Ran 'The fixture did not send a request during terminal verification.'
+        $baseline = Assert-Event $baseRun $baseEvent 'findings_ready'
+        $claudeRun = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        $models.aliases['@implementer'].provider = 'claude'
+        Set-Content -LiteralPath $modelPath -Value (ConvertTo-Json $models -Depth 6)
+        & $fixtureLauncher @launchArgs -Feature 'Fixture' -RunId $claudeRun.RunId
+        $models.aliases['@implementer'].provider = 'codex'
+        Set-Content -LiteralPath $modelPath -Value $modelJson
+        Push-Location -LiteralPath $fixtureRoot
+        try {
+            $codex = & $getReport -Transcript $baseRun.Transcript -Workspace $workspace | ConvertFrom-Json
+            $claude = & $getReport -Transcript $claudeRun.Transcript -Workspace $workspace | ConvertFrom-Json
+            $quotedWorkspace = if ($IsWindows) { "'" + $workspace.Replace("'", "''") + "'" }
+                else { "'" + $workspace.Replace("'", "'\''") + "'" }
+            $claudeDirectory = if ($IsWindows) { "Set-Location -LiteralPath $quotedWorkspace;" } else { "cd $quotedWorkspace &&" }
+            Assert-True ($codex.Implementer.Provider -eq 'codex' -and
+                $codex.Implementer.ResumeCommand.Contains("-C $quotedWorkspace")) 'The Codex report command lost its workspace.'
+            Assert-True ($claude.Implementer.Provider -eq 'claude' -and
+                $claude.Implementer.ResumeCommand.StartsWith($claudeDirectory)) 'The Claude report command lost its workspace.'
+        } finally {
+            Pop-Location
+        }
+        $cases = @(
+            @{ Pause = 'implement'; Next = 'reviews'; Completed = 1 }
+            @{ Pause = 'review_a'; Next = 'cross_checks'; Completed = 4; Change = $true }
+            @{ Pause = 'review_a'; Next = 'cross_checks'; Completed = 4; SubmoduleChange = $true }
+            @{ Pause = 'review_a'; Next = 'cross_checks'; Completed = 4; SubmoduleChange = $true; RemoveGitlink = $true }
+            @{ Pause = 'triage'; Completed = 8 }
+            @{ Limit = 'implement'; Next = 'implement'; Completed = 0; ResumeSetup = $true }
+            @{ Limit = 'implement'; Next = 'implement'; Completed = 0; Fresh = $true }
+            @{ Limit = 'review_b'; Next = 'reviews'; Completed = 3 }
+            @{ Limit = 'cross_check_b'; Next = 'cross_checks'; Completed = 6 }
+            @{ Limit = 'triage'; Next = 'triage'; Completed = 7 }
+        )
+        foreach ($case in $cases) {
+            if ($case.RemoveGitlink) {
+                git -C $workspace rm --quiet --cached -- 'sub module'
+                if ($LASTEXITCODE) { throw 'Could not stage removal of the submodule gitlink.' }
+                Assert-True ([IO.File]::Exists($submoduleFile)) 'The removed gitlink fixture lost its checkout.'
+            }
+            $pauseAt = $case.Pause
+            $retryStep = $null
+            $freshRetry = if ($case.Fresh) { $case.Limit }
+            if ($case.Limit) { $fixtureFailures[$case.Limit] = 'usage_limit' }
+            $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+            & $fixtureLauncher @launchArgs -Feature 'Fixture' -RunId $run.RunId
+            $ended = & $suspend -RunId $run.RunId -EvidenceRoot $evidence | ConvertFrom-Json
+            Assert-True ($ended.Result -eq 'ended' -and !(Test-Path -LiteralPath $run.Terminal) -and
+                [IO.File]::Exists($run.PauseRequest) -eq [bool]$case.Pause) 'Suspend changed an ended run.'
+            $line = & $watch -RunId $run.RunId -EvidenceRoot $evidence -TimeoutSeconds 1
+            if (!$case.Next) {
+                $null = Assert-Event $run $line 'findings_ready'
+                continue
+            }
+            $pausedReport = Assert-Event $run $line 'paused'
+            $event = $line | ConvertFrom-Json
+            $status = & $getStatus -RunId $run.RunId -EvidenceRoot $evidence | ConvertFrom-Json
+            Assert-True (!$pausedReport.Completed -and $pausedReport.Steps.Count -eq $case.Completed -and
+                $event.NextPhase -eq $case.Next -and $event.Recoverable -eq 'resume' -and $event.NextAction.Contains('-ResumeFrom') -and
+                $status.State -eq 'terminal' -and $status.Event.Type -eq 'paused' -and
+                @($status.Steps | Where-Object State -eq 'start').Count -eq 0) "The $($case.Next) pause lost steps or terminal details."
+            if ($case.Limit) {
+                Assert-True ($event.Reason.Class -eq 'usage_limit' -and $event.Reason.Step -eq $case.Limit -and
+                    $event.Reason.Provider -and $event.Reason.Model -and $event.Reason.LimitWindow -eq 'five_hour' -and
+                    $event.Reason.ResetsAt -and $event.NextAction.Contains('2026-12-05')) 'The usage pause lost its provider or reset.'
+            } else {
+                Assert-True ($event.Reason.Class -eq 'user_pause') 'The terminal event lost the user pause reason.'
+            }
+            $paused = Get-ReviewResume $run.Transcript $workspace
+            Assert-True ($paused.Pause.workspace_fingerprint -match '^[0-9A-F]{64}$') 'The pause did not save its fingerprint.'
+            $pending = @($steps | Where-Object { !$paused.Completed.ContainsKey($_) })
+            if ($case.Change) { [IO.File]::WriteAllText($pendingFile, 'Edited') }
+            if ($case.SubmoduleChange) {
+                $statusBefore = git -C $workspace status --porcelain=v1 -uall | Out-String
+                [IO.File]::AppendAllText($submoduleFile, "Another pending edit.`n")
+                $statusAfter = git -C $workspace status --porcelain=v1 -uall | Out-String
+                Assert-True ($statusBefore -ceq $statusAfter) 'The submodule fixture changed the parent status.'
+            }
+            $pauseAt = $null
+            $retryStep = $case.Limit
+            $fixtureFailures.Clear()
+            if ($case.ResumeSetup) {
+                $fixtureScenario = 'resume_setup'
+                $failedResume = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+                try {
+                    & $fixtureLauncher @launchArgs -ResumeFrom $run.Transcript -RunId $failedResume.RunId
+                    throw 'The resume setup failure did not stop the launcher.'
+                } catch {
+                    Assert-True ($_.Exception.Message -eq 'Fixture resume setup failed.') 'Resume failed for the wrong reason.'
+                } finally {
+                    $fixtureScenario = 'baseline'
+                }
+                $failedReport = Assert-Event $failedResume (& $watch -RunId $failedResume.RunId -EvidenceRoot $evidence -TimeoutSeconds 1) 'failed'
+                Assert-True ($failedReport.Problems -ccontains 'implement: usage_limit: Fixture provider failure.' -and
+                    $failedReport.Problems -ccontains 'launcher: setup: Fixture resume setup failed.') 'An inherited usage limit hid the current setup failure.'
+            }
+            # Resume must not need the fresh-run alias configuration.
+            Remove-Item -LiteralPath $modelPath
+            $resumed = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+            $literal = if ($IsWindows) { "'(?:[^']|'')*'" } else { "'[^']*'(?:\\''[^']*')*" }
+            $action = [regex]::Match($event.NextAction, "-ResumeFrom (?<transcript>$literal) -Workspace (?<workspace>$literal)(?=[ .])")
+            Assert-True ($action.Success) 'The paused event did not quote both paths for the shell.'
+            $transcriptLiteral = $action.Groups['transcript'].Value
+            $workspaceLiteral = $action.Groups['workspace'].Value
+            $paths = if ($IsWindows) {
+                $transcriptLiteral.Substring(1, $transcriptLiteral.Length - 2).Replace("''", "'")
+                $workspaceLiteral.Substring(1, $workspaceLiteral.Length - 2).Replace("''", "'")
+            } else {
+                sh -c "printf '%s\n' $transcriptLiteral $workspaceLiteral"
+                if ($LASTEXITCODE) { throw 'The shell could not read the paused event paths.' }
+            }
+            Assert-True ($paths.Count -eq 2 -and $paths[0] -ceq $run.Transcript -and
+                $paths[1] -ceq $workspace) 'The paused event changed the transcript or workspace path.'
+            Push-Location -LiteralPath $fixtureRoot
+            try {
+                & $fixtureLauncher -Workspace $paths[1] -ResumeFrom $paths[0] -EvidenceRoot $evidence -RunId $resumed.RunId
+            } finally {
+                Pop-Location
+            }
+            Set-Content -LiteralPath $modelPath -Value $modelJson
+            $resumedLog = Read-ReviewTranscript $resumed.Transcript $workspace
+            $started = @($resumedLog.Events | Where-Object type -eq 'node_start' | ForEach-Object step)
+            Assert-True (($started -join ',') -ceq ($pending -join ',') -and $resumedLog.Start.resume_from -ceq $run.Transcript) 'Resume started the wrong steps or lost the link.'
+            $report = Assert-Event $resumed (& $watch -RunId $resumed.RunId -EvidenceRoot $evidence -TimeoutSeconds 1) 'findings_ready'
+            foreach ($field in 'Findings', 'Resolved', 'Implementer', 'Steps', 'Tokens', 'RecordedUsd', 'EstimatedUsd') {
+                $actual = ConvertTo-Json -InputObject $report.$field -Depth 15 -Compress
+                $expectedReport = ConvertTo-Json -InputObject $baseline.$field -Depth 15 -Compress
+                Assert-True ($actual -ceq $expectedReport) "Resume differed from the uninterrupted report for $field ($($case.Next))."
+            }
+            if ($case.Change) {
+                Assert-True (@($report.Problems -clike "Workspace changed since run $($run.RunId) paused.*").Count -eq 1) 'Resume did not detect changed contents in the untracked file with a non-ASCII path.'
+                $originalRun = $resumed
+                $originalRoundId = $run.RunId
+            } elseif ($case.SubmoduleChange) {
+                Assert-True (@($report.Problems -clike "Workspace changed since run $($run.RunId) paused.*").Count -eq 1) 'Resume missed a second edit in an already-dirty submodule.'
+            } else {
+                Assert-True (($report.Problems -join ',') -ceq ($baseline.Problems -join ',')) 'Resume added unexpected report problems.'
+            }
+        }
+
+        $pauseAt = $null
+        $retryStep = $null
+        $originalSessions = (& $getReport -Transcript $originalRun.Transcript -Workspace $workspace -IncludeContinuation |
+            ConvertFrom-Json).ReviewerSessions
+        $continuation = Get-ReviewContinuation $originalRun.Transcript $workspace
+        Assert-True ($continuation.SourceTriage.SessionId -eq $stableSessions.triage -and
+            $continuation.PreviousOpen[2].SourceIds[0] -eq "$originalRoundId/c/F1") 'Continue lost the resumed round sources or triage session.'
+        $continued = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        $pauseAt = 'continue'
+        & $fixtureLauncher @launchArgs -ContinueFrom $originalRun.Transcript -Corrections 'Fixture corrections' -Feature 'Fixture' -RunId $continued.RunId
+        $pauseAt = 'review_b'
+        $firstResume = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        & $fixtureLauncher @launchArgs -ResumeFrom $continued.Transcript -RunId $firstResume.RunId
+        $pauseAt = $null
+        $lastResume = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        & $fixtureLauncher @launchArgs -ResumeFrom $firstResume.Transcript -RunId $lastResume.RunId
+        $report = Assert-Event $lastResume (& $watch -RunId $lastResume.RunId -EvidenceRoot $evidence -TimeoutSeconds 1) 'findings_ready'
+        $history = Read-ReviewRoundTranscript $lastResume.Transcript $workspace
+        Assert-True ($history.Start.continue_from -eq $originalRun.Transcript -and $history.Start.corrections -eq 'Fixture corrections' -and
+            $report.Steps.Count -eq 8 -and $report.Findings[2].Votes.Count -eq 6 -and
+            $report.Findings[2].SourceIds[1] -eq "$originalRoundId/c/F1") 'The resumed continue chain lost earlier steps, votes, or source IDs.'
+
+        $fixtureFailures.review_a = 'usage_limit'
+        $fixtureFailures.review_b = 'provider_error'
+        $mixed = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        try {
+            & $fixtureLauncher @launchArgs -ReviewPending -RunId $mixed.RunId
+            throw 'A mixed failure batch finished.'
+        } catch {
+            Assert-True ($_.Exception.Data['ReviewFailure'].reason -eq 'provider_error') 'A usage limit hid another failure.'
+        }
+        $null = Assert-Event $mixed (& $watch -RunId $mixed.RunId -EvidenceRoot $evidence -TimeoutSeconds 1) 'failed'
     } finally {
         Remove-Item -LiteralPath $fixtureRoot -Recurse -Force
     }
@@ -329,6 +624,16 @@ $triageBinding = @{ binding = @{ provider = 'codex'; model = @{ requested = 'fix
 $triageTokens = @{ input = 100; cacheRead = 50; cacheWrite = 0; output = 10 }
 
 try {
+    foreach ($quote in [char[]]@(0x27, 0x2018, 0x2019, 0x201A, 0x201B)) {
+        $path = "C:\repos\O${quote}Brien"
+        $literal = Format-ReviewShellLiteral $path -PowerShell
+        $tokens = $null
+        $parseErrors = $null
+        [void][System.Management.Automation.Language.Parser]::ParseInput($literal, [ref]$tokens, [ref]$parseErrors)
+        Assert-True (!$parseErrors.Count -and $tokens.Count -eq 2 -and
+            $tokens[0].Kind -eq 'StringLiteral' -and $tokens[0].Value -ceq $path) "The PowerShell path literal did not round-trip for $path."
+    }
+
     $prompts = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'FeatureReviewPrompts.psd1')
     $triageJson = ConvertTo-Json -InputObject $outputs.triage -Depth 10
     Assert-True (Test-Json -Json $triageJson -Schema $prompts.TriageSchema) 'The merged issue fails the triage schema.'
@@ -926,6 +1231,26 @@ try {
     $claudeReset = [datetimeoffset]::FromUnixTimeSeconds(1796340000)
     Assert-True ($claudeLimit.reason -eq 'usage_limit' -and $claudeLimit.limit_window -eq 'five_hour' -and
         $claudeLimit.resets_at -eq $claudeReset.ToString('o')) 'Claude reset time or limit window was lost.'
+    & {
+        $pipelinePath = Join-Path $PSScriptRoot 'Invoke-ReviewPipeline.ps1'
+        $pipelineAst = [System.Management.Automation.Language.Parser]::ParseFile($pipelinePath, [ref]$null, [ref]$null)
+        $definition = $pipelineAst.Find({
+            $args[0] -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+                $args[0].Name -eq 'Get-ReviewStepFailure'
+        }, $false)
+        . ([scriptblock]::Create($definition.Extent.Text))
+        $session = [guid]::NewGuid()
+        $step = @{
+            Spec = @{ Provider = 'claude'; Model = 'fixture-claude'; SessionId = [guid]::Empty }
+            Process = @{ ExitCode = 1; ExitTime = [datetime]::Now }
+            StdoutPath = Join-Path $evidence 'claude-limit.stdout'
+            StderrPath = Join-Path $evidence 'claude-limit.stderr'
+        }
+        [IO.File]::WriteAllText($step.StdoutPath, $claudeRejection.Replace('<guid>', $session.ToString('D')))
+        [IO.File]::WriteAllText($step.StderrPath, '')
+        $failure = Get-ReviewStepFailure $step 'Fixture provider failure.'
+        Assert-True ($failure.reason -eq 'usage_limit' -and $failure.session_id -eq $session.ToString('D')) 'A Claude rejection without a system or result event lost its session.'
+    }
     $weeklyRejection = '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day"}}'
     $claudeLatest = Get-ReviewProviderFailure -Provider claude -Model fixture-claude -Response "$claudeRejection`n$weeklyRejection"
     Assert-True ($claudeLatest.reason -eq 'usage_limit' -and $claudeLatest.limit_window -eq 'seven_day' -and

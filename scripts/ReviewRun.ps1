@@ -1,5 +1,84 @@
 #Requires -Version 7.3
 
+function Read-ReviewTranscript([string]$Path, [string]$Workspace) {
+    $root = (Get-Item -LiteralPath $Workspace).FullName
+    $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $log = Get-Item -LiteralPath $Path
+    $lines = @(Get-Content -LiteralPath $log.FullName -Encoding UTF8)
+    $start = $null
+    $truncated = $false
+    $events = @(for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ([string]::IsNullOrWhiteSpace($lines[$i])) { continue }
+        try {
+            $event = ConvertFrom-Json -InputObject $lines[$i]
+        } catch {
+            if ($start -and $i -eq $lines.Count - 1) {
+                $truncated = $true
+                break
+            }
+            throw
+        }
+        if (!$start -and $event.type -ceq 'workflow_start') {
+            if ($event.workflow_name -cne 'feature-review' -or $event.runner -cne 'powershell') {
+                throw 'Use the JSONL transcript of a PowerShell feature-review run.'
+            }
+            if ($event.version -ne 1) { throw "Unsupported PowerShell transcript version. Version=$($event.version)" }
+            $start = $event
+        }
+        $event
+    })
+    if (!$start) { throw 'The PowerShell transcript has no run start record.' }
+    $runId = [guid]::Empty
+    if (![guid]::TryParse($start.workflow_id, [ref]$runId)) { throw 'The run ID is missing or invalid.' }
+    if (![string]::Equals($root, $start.workspace, $comparison)) {
+        throw "The run belongs to a different workspace. Workspace=$($start.workspace)"
+    }
+    @{
+        Path = $log.FullName; Start = $start; RunId = $runId.ToString('D'); Events = $events; Truncated = $truncated
+        ReviewerLetters = @(if ($null -eq $start.reviewers) { 'a', 'b' } else { $start.reviewers })
+    }
+}
+
+function Read-ReviewRoundTranscript([string]$Transcript, [string]$Workspace) {
+    $current = Read-ReviewTranscript $Transcript $Workspace
+    $round = $current
+    $segments = [Collections.Generic.Stack[object]]::new()
+    $segments.Push($current)
+    $seen = [Collections.Generic.HashSet[string]]::new()
+    [void]$seen.Add($current.RunId)
+    while ($round.Start.resume_from) {
+        $round = Read-ReviewTranscript $round.Start.resume_from $Workspace
+        if (!$seen.Add($round.RunId)) { throw "The resume history repeats a run. RunId=$($round.RunId)" }
+        if ($round.Truncated -or $round.Events[-1].type -ne 'workflow_paused') {
+            throw "The resume history requires a paused run. RunId=$($round.RunId)"
+        }
+        $segments.Push($round)
+    }
+    $current.RoundId = $round.RunId
+    $current.RoundEvents = @(foreach ($segment in $segments) { $segment.Events })
+    $current
+}
+
+function Get-ReviewResume([string]$Transcript, [string]$Workspace) {
+    $source = Read-ReviewRoundTranscript $Transcript $Workspace
+    $pause = $source.Events[-1]
+    if ($source.Truncated -or $pause.type -ne 'workflow_paused' -or
+        $pause.next_phase -notin 'implement', 'continue', 'reviews', 'cross_checks', 'triage') {
+        throw 'Use -ResumeFrom with the transcript of a paused run.'
+    }
+    $completed = @{}
+    $retries = @{}
+    foreach ($event in $source.RoundEvents) {
+        if ($event.type -eq 'node_complete') {
+            $completed[$event.step] = @{ Result = $event.output; SessionId = $event.session_id }
+            $retries.Remove($event.step)
+        } elseif ($event.type -eq 'node_failed' -and $event.reason -eq 'usage_limit') {
+            $retries[$event.step] = $event
+        }
+    }
+    @{ Source = $source; Pause = $pause; Completed = $completed; Retries = $retries }
+}
+
 function Get-ReviewContinuation([string]$Transcript, [string]$Workspace) {
     $report = Join-Path $PSScriptRoot 'Get-ReviewRunReport.ps1'
     $seen = [Collections.Generic.HashSet[string]]::new()
@@ -51,10 +130,10 @@ function Get-ReviewContinuation([string]$Transcript, [string]$Workspace) {
     while ($source) {
         foreach ($issue in @($source.Findings) + @($source.Resolved)) {
             $issue.SourceIds = @(foreach ($sourceId in $issue.SourceIds) {
-                if ($sourceId -cmatch '^[a-z]/') { "$($source.RunId)/$sourceId" } else { $sourceId }
+                if ($sourceId -cmatch '^[a-z]/') { "$($source.RoundId)/$sourceId" } else { $sourceId }
             })
             foreach ($check in $issue.EvidenceChecks) {
-                if ($check.SourceId -cmatch '^[a-z]/') { $check.SourceId = "$($source.RunId)/$($check.SourceId)" }
+                if ($check.SourceId -cmatch '^[a-z]/') { $check.SourceId = "$($source.RoundId)/$($check.SourceId)" }
             }
         }
         $open.AddRange([object[]]$source.Findings)
@@ -87,6 +166,8 @@ function Get-ReviewRunPaths([guid]$RunId, [string]$EvidenceRoot) {
         Launch = Join-Path $directory 'launch.json'
         Transcript = Join-Path $directory 'transcript.jsonl'
         Terminal = Join-Path $directory 'terminal.json'
+        TerminalLock = Join-Path $directory 'terminal.lock'
+        PauseRequest = Join-Path $directory 'pause.request'
     }
 }
 
@@ -128,12 +209,19 @@ function Start-ReviewRun($Run, $Launch) {
     }
 }
 
-function Write-ReviewRunStart($Run, $Launch, [string]$VcsGuide, [string[]]$ReviewerLetters, $ReviewerModels) {
+function Write-ReviewRunStart($Run, $Launch, [string]$VcsGuide, [string[]]$ReviewerLetters, $ReviewerModels, $Bindings) {
     $entry = [ordered]@{
         type = 'workflow_start'; workflow_id = $Run.RunId; ts = [DateTime]::UtcNow.ToString('o')
         workflow_name = 'feature-review'; runner = 'powershell'; version = 1
         workspace = $Launch.Workspace; mode = $Launch.Mode; feature = $Launch.Feature
         vcs_guide = $VcsGuide; continue_from = if ($Launch.ContinueFrom) { $Launch.ContinueFrom }
+    }
+    if ($Launch.ResumeFrom) { $entry.resume_from = $Launch.ResumeFrom }
+    if ($Launch.Corrections) { $entry.corrections = $Launch.Corrections }
+    if ($Bindings) {
+        $entry.implementer_model = $Bindings.Implementer
+        $entry.implementer_permissions = $Bindings.ImplementerPermissions
+        $entry.triage_model = $Bindings.Triage
     }
     if ($ReviewerLetters) { $entry.reviewers = $ReviewerLetters }
     if ($ReviewerModels) { $entry.reviewer_models = $ReviewerModels }
@@ -244,6 +332,116 @@ function Select-ReviewStepFailure($Failures) {
     $Failures | Select-Object -First 1
 }
 
+function Invoke-ReviewWorkspaceCommand([string]$Workspace, [string]$Command, [string[]]$Arguments, [switch]$AllowMissingHead) {
+    $info = [Diagnostics.ProcessStartInfo]::new($Command)
+    $info.WorkingDirectory = $Workspace
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $info.StandardOutputEncoding = $utf8
+    $info.StandardErrorEncoding = $utf8
+    foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $errorOutput = $process.StandardError.ReadToEndAsync()
+        $output = $process.StandardOutput.ReadToEnd()
+        $process.WaitForExit()
+        $message = $errorOutput.GetAwaiter().GetResult().Trim()
+        if ($AllowMissingHead -and $process.ExitCode -eq 1) { return }
+        if ($process.ExitCode -ne 0) { throw "$Command exited with code $($process.ExitCode). $message" }
+        $output
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Get-ReviewWorkspaceFingerprint([string]$Workspace, [switch]$GitSubmodule) {
+    $parts = [Collections.Generic.List[string]]::new()
+    if (!$GitSubmodule -and [IO.Directory]::Exists((Join-Path $Workspace '.plastic'))) {
+        $header = Invoke-ReviewWorkspaceCommand $Workspace cm @('status', '--header', '--machinereadable', '--nomergesinfo')
+        # The header identifies the loaded changeset, repository, and server.
+        $base = [regex]::Match($header, '(?m)^STATUS[ \t]+-?\d+[ \t]+[^\r\n]+')
+        if (!$base.Success) { throw 'Plastic status did not identify the loaded changeset and repository.' }
+        $parts.Add($base.Value.TrimEnd())
+        $status = Invoke-ReviewWorkspaceCommand $Workspace cm @('status', '--all', '--xml', '--fullpaths')
+        $changes = ([xml]$status).StatusOutput.Changes.Change
+        $paths = @(foreach ($change in $changes | Sort-Object -Property Path, OldPath, Type -CaseSensitive) {
+            $parts.Add([string]$change.Type)
+            $parts.Add([string]$change.Path)
+            $parts.Add([string]$change.OldPath)
+            $change.Path
+        })
+    } else {
+        $head = Invoke-ReviewWorkspaceCommand $Workspace git @('rev-parse', '--verify', '--quiet', 'HEAD') -AllowMissingHead
+        $status = Invoke-ReviewWorkspaceCommand $Workspace git @('--no-optional-locks', 'status', '--porcelain=v1', '-z', '-uall', '--ignore-submodules=none')
+        $diff = @('--no-optional-locks', 'diff', '--binary', '--no-ext-diff', '--no-textconv', '--no-color', '--ignore-submodules=none')
+        $parts.Add($head)
+        $parts.Add($status)
+        $parts.Add((Invoke-ReviewWorkspaceCommand $Workspace git ($diff + @('--cached', '--'))))
+        if ($head) { $diff += 'HEAD' }
+        $parts.Add((Invoke-ReviewWorkspaceCommand $Workspace git ($diff + '--')))
+        $untracked = Invoke-ReviewWorkspaceCommand $Workspace git @('ls-files', '--others', '--exclude-standard', '-z')
+        $paths = $untracked.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries)
+        $index = Invoke-ReviewWorkspaceCommand $Workspace git @('ls-files', '--stage', '-z')
+        $submodules = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+        # A staged removal can leave the initialized checkout on disk.
+        $headTree = if ($head) { Invoke-ReviewWorkspaceCommand $Workspace git @('ls-tree', '-r', '-z', 'HEAD') }
+        foreach ($entry in ($index + $headTree).Split([char]0)) {
+            if ($entry.StartsWith('160000 ', [StringComparison]::Ordinal)) {
+                [void]$submodules.Add(($entry -split "`t", 2)[1])
+            }
+        }
+        foreach ($path in $submodules) {
+            $submodule = Get-Item -LiteralPath (Join-Path $Workspace $path) -Force -ErrorAction SilentlyContinue
+            if ($submodule.PSIsContainer -and !$submodule.LinkTarget -and
+                (Test-Path -LiteralPath (Join-Path $submodule.FullName '.git'))) {
+                $parts.Add($path)
+                $parts.Add((Get-ReviewWorkspaceFingerprint $submodule.FullName -GitSubmodule))
+            }
+        }
+    }
+
+    foreach ($path in $paths) {
+        $fullPath = [IO.Path]::GetFullPath($path, $Workspace)
+        $item = Get-Item -LiteralPath $fullPath -Force -ErrorAction SilentlyContinue
+        if (!$item) { continue }
+        $content = if ($item.LinkTarget) { $item.LinkTarget }
+            elseif (!$item.PSIsContainer) { (Get-FileHash -LiteralPath $fullPath).Hash }
+        $parts.Add($path)
+        $parts.Add($content)
+    }
+    $json = ConvertTo-Json -InputObject $parts -Compress
+    [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($json)))
+}
+
+function Format-ReviewShellLiteral([string]$Value, [switch]$PowerShell = $IsWindows) {
+    if ($PowerShell) {
+        return "'" + ($Value -replace "['\u2018-\u201B]", '$0$0') + "'"
+    }
+    "'" + $Value.Replace("'", "'\''") + "'"
+}
+
+function Write-ReviewRunPause($Run, [string]$Workspace, [string]$NextPhase, $Failure) {
+    $reason = ConvertTo-ReviewFailureReason $Failure
+    $path = Format-ReviewShellLiteral $Run.Transcript
+    $workspacePath = Format-ReviewShellLiteral $Workspace
+    $command = "Run Invoke-FeatureReview.ps1 with -ResumeFrom $path -Workspace $workspacePath"
+    $action = "$command."
+    if ($reason.Class -eq 'usage_limit') {
+        $when = if ($reason.ResetsAt) { "after $($reason.ResetsAt)" } else { 'when usage is available' }
+        $action = "$command $when."
+    }
+    $fields = @{ Reason = $reason; Recoverable = 'resume'; NextAction = $action; next_phase = $NextPhase }
+    try {
+        $fields.workspace_fingerprint = Get-ReviewWorkspaceFingerprint $Workspace
+    } catch {
+        Write-ReviewRunRecord $Run 'workspace_changed' @{ message = "Could not fingerprint the workspace at pause. $($_.Exception.Message)" }
+    }
+    Write-ReviewRunRecord $Run 'workflow_paused' $fields -Durable
+    Write-Host "[workflow] Paused before $NextPhase ($($reason.Class))."
+}
+
 function Write-ReviewRunFailure($Run, $Launch, [string]$Message, $Failure) {
     if (![IO.File]::Exists($Run.Transcript)) {
         Write-ReviewRunStart $Run $Launch
@@ -261,14 +459,25 @@ function Write-ReviewRunFailure($Run, $Launch, [string]$Message, $Failure) {
     Write-ReviewRunRecord $Run 'workflow_failed' $fields -Durable
 }
 
-function Get-ReviewTerminalEvent($Run) {
-    if ([IO.File]::Exists($Run.Terminal)) { return [IO.File]::ReadAllText($Run.Terminal).TrimEnd() }
+function Test-ReviewLauncherEnded($Run) {
     # The launch record is published only after the launcher holds the lease.
-    if (![IO.File]::Exists($Run.Launch)) { return }
+    if (![IO.File]::Exists($Run.Launch)) { return $false }
     try {
-        $lease = [IO.File]::Open($Run.Lease, 'Open', 'ReadWrite', 'None')
+        $probe = [IO.File]::Open($Run.Lease, 'Open', 'Read', 'ReadWrite')
+        try { $true } finally { $probe.Dispose() }
     } catch [IO.IOException] {
         if (![IO.File]::Exists($Run.Lease)) { throw }
+        $false
+    }
+}
+
+function Get-ReviewTerminalEvent($Run) {
+    if ([IO.File]::Exists($Run.Terminal)) { return [IO.File]::ReadAllText($Run.Terminal).TrimEnd() }
+    if (!(Test-ReviewLauncherEnded $Run)) { return }
+    try {
+        $verification = [IO.File]::Open($Run.TerminalLock, 'OpenOrCreate', 'ReadWrite', 'None')
+    } catch [IO.IOException] {
+        if (![IO.File]::Exists($Run.TerminalLock)) { throw }
         return
     }
     try {
@@ -288,6 +497,13 @@ function Get-ReviewTerminalEvent($Run) {
                 $message = $last.message
                 if ($last.Reason) {
                     $outcome = @{ Reason = $last.Reason; Recoverable = $last.Recoverable; NextAction = $last.NextAction }
+                }
+            }
+            'workflow_paused' {
+                $type = 'paused'
+                $outcome = @{
+                    Reason = $last.Reason; Recoverable = $last.Recoverable
+                    NextAction = $last.NextAction; NextPhase = $last.next_phase
                 }
             }
             'workflow_complete' {
@@ -348,11 +564,11 @@ function Get-ReviewTerminalEvent($Run) {
             if (!$outcome) {
                 $outcome = Get-ReviewFailureOutcome @{ reason = 'interrupted'; step = $failureStep; message = $message }
             }
-            foreach ($key in $outcome.Keys) { $event[$key] = $outcome[$key] }
         }
+        foreach ($key in $outcome.Keys) { $event[$key] = $outcome[$key] }
         Write-ReviewAtomicJson $Run.Terminal $event
         [IO.File]::ReadAllText($Run.Terminal).TrimEnd()
     } finally {
-        $lease.Dispose()
+        $verification.Dispose()
     }
 }

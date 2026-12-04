@@ -12,7 +12,11 @@ param(
     # corrections before the review: the run that implemented, or a later continue run.
     [Parameter(Mandatory, ParameterSetName = 'Continue')][string]$ContinueFrom,
     [Parameter(Mandatory, ParameterSetName = 'Continue')][string]$Corrections,
+    [Parameter(Mandatory, ParameterSetName = 'Resume')][string]$ResumeFrom,
     # Git only: also review commits since the branch split from this revision, such as main.
+    [Parameter(ParameterSetName = 'Implement')]
+    [Parameter(ParameterSetName = 'Review')]
+    [Parameter(ParameterSetName = 'Continue')]
     [string]$Base,
     [string]$EvidenceRoot = (Join-Path $HOME '.feature-review/runs'),
     [guid]$RunId = [guid]::NewGuid()
@@ -23,8 +27,20 @@ $ErrorActionPreference = 'Stop'
 
 $mode = switch ($PSCmdlet.ParameterSetName) { 'Review' { 'review' } 'Continue' { 'continue' } default { 'implement' } }
 $workspacePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Workspace)
+$resume = if ($ResumeFrom) { Get-ReviewResume $ResumeFrom $workspacePath }
+if ($resume) {
+    if ($RunId.ToString('D') -in $resume.Source.RoundEvents.workflow_id) {
+        throw 'Use a new run ID to resume a paused run.'
+    }
+    $start = $resume.Source.Start
+    $mode = $start.mode
+    $Feature = $start.feature
+    $Corrections = $start.corrections
+    $ContinueFrom = $start.continue_from
+    $ResumeFrom = $resume.Source.Path
+}
 $run = Get-ReviewRunPaths $RunId $EvidenceRoot
-$launch = @{ Workspace = $workspacePath; Mode = $mode; Feature = $Feature; ContinueFrom = $ContinueFrom }
+$launch = @{ Workspace = $workspacePath; Mode = $mode; Feature = $Feature; ContinueFrom = $ContinueFrom; ResumeFrom = $ResumeFrom }
 
 # Missing revisions and failed repository probes are handled by the caller.
 function Invoke-Git([string[]]$Arguments) {
@@ -39,7 +55,9 @@ try {
     $root = (Get-Item -LiteralPath $workspacePath).FullName
 
     # Check Plastic first: a Plastic workspace can also contain an empty .git folder.
-    if (Test-Path -LiteralPath (Join-Path $root '.plastic') -PathType Container) {
+    if ($resume) {
+        $vcsGuide = $start.vcs_guide
+    } elseif (Test-Path -LiteralPath (Join-Path $root '.plastic') -PathType Container) {
         if ($Base) { throw 'Use -Base only in a git repository.' }
         $vcsGuide = 'This is a Plastic SCM workspace. Review every pending change, including added, moved, ' +
             'and deleted files. Do not use cm diff with a workspace file path because it opens a graphical diff. ' +
@@ -77,7 +95,7 @@ try {
 
     & (Join-Path $PSScriptRoot 'scripts/Invoke-ReviewPipeline.ps1') @continuation -Workspace $root -Mode $mode `
         -Feature $Feature -VcsGuide $vcsGuide -Corrections $Corrections `
-        -ContinueFrom $ContinueFrom -EvidenceRoot $EvidenceRoot -Run $run
+        -ContinueFrom $ContinueFrom -Resume $resume -EvidenceRoot $EvidenceRoot -Run $run
 } catch {
     Write-ReviewRunFailure $run $launch $_.Exception.Message $_.Exception.Data['ReviewFailure']
     throw

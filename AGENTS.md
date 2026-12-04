@@ -41,6 +41,8 @@ Changes to the report contract or fix rule need a matching change in implement-t
 
 Failed terminal events include `Reason`, `Recoverable`, and `NextAction`. `Reason` has `Class` and `Step`, plus `Provider`, `Model`, `LimitWindow`, `ResetsAt`, and `Message` when available. `Recoverable` is `fresh`, `resume`, or `retry`. The implement-ticket round helper passes all three fields from the terminal event into its compact result. `Problems` lists each failed step by name, class, and message, including a failed triage step in a completed run. On failed runs, `Steps` keeps each completed step's output, session ID, and usage.
 
+IMP-9 consumes the terminal event `Type: paused` with `Reason`, `Recoverable: resume`, `NextAction`, and `NextPhase`. The reason class is `user_pause` or `usage_limit`. Request a pause with `scripts/Suspend-ReviewRun.ps1 -RunId [-EvidenceRoot]`. Resume with the paused event's transcript via `Invoke-FeatureReview.ps1 -ResumeFrom` and a new run ID. A changed workspace appears in `Problems`. The report follows `resume_from` for the steps of the same round and `continue_from` for earlier review rounds.
+
 ## Prompt cache
 
 Preserve prompt-cache reuse when changing the pipeline. The initial implementer and the first independent reviews start fresh. A zero cache read on the first model request is expected only for these fresh sessions. Fresh sessions can also hit an existing cache.
