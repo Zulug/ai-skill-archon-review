@@ -9,6 +9,10 @@ param(
     [string]$Corrections,
     $SourceImplementer,
     [hashtable]$SourceReviewers = @{},
+    $SourceTriage,
+    [switch]$TriageNeedsEarlierIssues,
+    [object[]]$PreviousOpen = @(),
+    [object[]]$PreviousResolved = @(),
     [string]$ContinueFrom,
     [hashtable]$Run
 )
@@ -78,11 +82,13 @@ function Start-ReviewStep([hashtable]$Spec) {
         StdoutPath = Join-Path $directory 'stdout.jsonl'
     }
     try {
+        $executable = if ($executables.ContainsKey($Spec.Provider)) { $executables[$Spec.Provider] }
+            else { Resolve-ReviewExecutable $Spec.Provider }
         $arguments = Get-ReviewProviderArguments -Provider $Spec.Provider -SessionId $Spec.SessionId `
             -Model $Spec.Model -Effort $Spec.Effort -Workspace $Workspace -Schema $Spec.Schema `
             -SchemaPath $schemaPath -WriteAccess:$Spec.WriteAccess `
             -FullAccess:($Spec.ImplementerPermissions -ceq 'full-access')
-        $info = New-ReviewProviderProcessInfo $Spec.Provider $executables[$Spec.Provider] $arguments $Workspace
+        $info = New-ReviewProviderProcessInfo $Spec.Provider $executable $arguments $Workspace
         $step.StdoutFile = [IO.File]::Open($step.StdoutPath, 'CreateNew', 'Write', 'Read')
         $step.StderrFile = [IO.File]::Open((Join-Path $directory 'stderr.log'), 'CreateNew', 'Write', 'Read')
         $step.Process = [Diagnostics.Process]::Start($info)
@@ -122,18 +128,20 @@ function Receive-ReviewStep($Step) {
     if ($spec.WriteAccess -and [string]::IsNullOrWhiteSpace($turn.Result.summary)) {
         throw 'The implementer returned an empty summary.'
     }
-
-    Write-ReviewRunRecord $Run 'node_complete' @{
+    $record = @{
         step = $spec.Id; execution = @{ binding = $Step.Binding }; evidence = $spec.Id
         duration_ms = [math]::Round(($Step.Process.ExitTime.ToUniversalTime() - $Step.Started).TotalMilliseconds)
         session_id = $turn.SessionId; output = $turn.Result; tokens = $turn.Tokens; cost_usd = $turn.CostUsd
+        resume_session_id = if ($spec.SessionId -ne [guid]::Empty) { $spec.SessionId.ToString() }
         prior_tokens = $spec.PriorTokens; prior_cost_usd = $spec.PriorCostUsd
     }
+    if ($spec.Id -eq 'triage') { $record.previous_open_source_ids = $spec.PreviousOpenSourceIds }
+    Write-ReviewRunRecord $Run 'node_complete' $record
     Write-Host "[workflow] Completed $($spec.Id)"
     $turn
 }
 
-function Invoke-ReviewSteps([hashtable[]]$Specs) {
+function Invoke-ReviewSteps([hashtable[]]$Specs, [switch]$Optional) {
     $active = [Collections.Generic.List[hashtable]]::new()
     $results = @{}
     $failed = [Collections.Generic.List[string]]::new()
@@ -160,11 +168,19 @@ function Invoke-ReviewSteps([hashtable[]]$Specs) {
                 Close-ReviewStep $step
             }
         }
-        if ($failed.Count) { throw "Failed steps: $($failed -join ', '). See $transcript." }
+        if ($failed.Count -and !$Optional) { throw "Failed steps: $($failed -join ', '). See $transcript." }
         $results
     } finally {
         foreach ($step in $active) { Close-ReviewStep $step }
     }
+}
+
+function Resolve-ReviewExecutable([string]$Provider) {
+    $executable = Get-ReviewProviderExecutable $Provider
+    if (!$executable -or !(Test-Path -LiteralPath $executable -PathType Leaf)) {
+        throw "Install the $Provider CLI or set $($Provider.ToUpperInvariant())_BIN_PATH to its executable."
+    }
+    $executable
 }
 
 $lease = $null
@@ -198,16 +214,7 @@ try {
     }
     $executables = @{}
     foreach ($provider in @($models.Values.Provider | Sort-Object -Unique)) {
-        $executable = switch -CaseSensitive ($provider) {
-            'codex' { Get-CodexExecutable }
-            'claude' { Get-ClaudeExecutable }
-            'agy' { Get-AgyExecutable }
-            default { throw "Unsupported provider. Provider=$provider" }
-        }
-        if (!$executable -or !(Test-Path -LiteralPath $executable -PathType Leaf)) {
-            throw "Install the $provider CLI or set $($provider.ToUpperInvariant())_BIN_PATH to its executable."
-        }
-        $executables[$provider] = $executable
+        $executables[$provider] = Resolve-ReviewExecutable $provider
     }
     $prompts = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'FeatureReviewPrompts.psd1')
 
@@ -236,6 +243,10 @@ try {
         }
     }
 
+    $reviewContinuation = if ($Mode -eq 'continue') {
+        $openJson = ConvertTo-Json -InputObject $PreviousOpen -Depth 20
+        $prompts.ReviewContinuation -f $openJson, $Corrections
+    }
     $reviewSpecs = foreach ($side in 'a', 'b') {
         $reviewer = $models["reviewer-$side"]
         $reviewMethod = if ($reviewer.Provider -ceq 'codex') {
@@ -248,8 +259,8 @@ try {
             SessionId = [guid]::Empty; WriteAccess = $false
         }
         $session = $SourceReviewers[$side]
+        if ($reviewContinuation) { $spec.Prompt = $reviewContinuation + "`n`n" + $spec.Prompt }
         if ($session) {
-            $spec.Prompt = $prompts.ReviewContinuation + "`n`n" + $spec.Prompt
             $spec.SessionId = [guid]$session.SessionId
             $spec.PriorTokens = $session.Tokens
             $spec.PriorCostUsd = $session.CostUsd
@@ -266,7 +277,44 @@ try {
             Schema = $spec.Schema; SessionId = [guid]$reviews[$spec.Id].SessionId; WriteAccess = $false
         }
     }
-    $null = Invoke-ReviewSteps $crossCheckSpecs
+    $crossChecks = Invoke-ReviewSteps $crossCheckSpecs
+    try {
+        if ($Mode -ne 'continue') { $SourceTriage = $null }
+        $triageBinding = (Get-ReviewModels @('triage')).triage
+        if ($SourceTriage) {
+            $triageBinding = @{
+                Provider = $SourceTriage.Provider; Model = $SourceTriage.Model; Effort = $SourceTriage.Effort
+            }
+        }
+        if ($triageBinding.Provider -cnotin @('codex', 'claude')) { throw 'Triage requires Codex or Claude.' }
+        $roundInput = [ordered]@{
+            RunId = $Run.RunId; VcsGuide = $VcsGuide; Corrections = $Corrections
+            review_a = $reviews.review_a.Result; review_b = $reviews.review_b.Result
+            cross_check_a = $crossChecks.cross_check_a.Result; cross_check_b = $crossChecks.cross_check_b.Result
+        }
+        if (!$SourceTriage -or $TriageNeedsEarlierIssues) {
+            $roundInput.PreviousOpen = $PreviousOpen
+            $roundInput.PreviousResolved = $PreviousResolved
+        }
+        if ($SourceTriage -and $TriageNeedsEarlierIssues) {
+            $roundInput.PreviousIssuesNote = 'The previous triage output was rejected. Use PreviousOpen and PreviousResolved as the earlier issue lists for this round.'
+        }
+        $inputJson = ConvertTo-Json -InputObject $roundInput -Depth 20
+        $triageSpec = $triageBinding + @{
+            Id = 'triage'; Schema = $prompts.TriageSchema; WriteAccess = $false
+            SessionId = [guid]::Empty; Prompt = $prompts.Triage -f $prompts.ReadOnly, $prompts.SearchRules, $inputJson
+            PreviousOpenSourceIds = @($PreviousOpen | ForEach-Object SourceIds)
+        }
+        if ($SourceTriage) {
+            $triageSpec.Prompt = $prompts.TriageContinuation -f $inputJson
+            $triageSpec.SessionId = [guid]$SourceTriage.SessionId
+            $triageSpec.PriorTokens = $SourceTriage.Tokens
+            $triageSpec.PriorCostUsd = $SourceTriage.CostUsd
+        }
+        $null = Invoke-ReviewSteps @($triageSpec) -Optional
+    } catch {
+        Write-ReviewRunRecord $Run 'node_failed' @{ step = 'triage'; message = $_.Exception.Message }
+    }
     Write-ReviewRunRecord $Run 'workflow_complete' @{ status = 'completed' } -Durable
     Write-Host '[workflow] Completed feature-review'
 } catch {

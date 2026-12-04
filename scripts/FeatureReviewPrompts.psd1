@@ -103,10 +103,95 @@ review. Read the current diff and review the full change again, including code c
 the last round. Verify every finding against the current code. Report any issue that still
 applies and any new issue. Leave out resolved findings and earlier assessments.
 
-The feature request can list findings that were already triaged and left open, and fixes made
-in the last round. Do not report a listed open finding again unless the change at its location
+Do not report a listed open finding again unless the change at its location
 now makes it worse or you have evidence that was missing before. Check each listed fix against
 the current code, and report a fix that is incomplete or broke related behavior.
+
+Open issues from the prior review rounds (JSON):
+{0}
+
+Fixes requested in this round's corrections:
+{1}
+'@
+    Triage = @'
+Maintain the list of issues in the current change. Read the current change and verify each
+issue against the code using the round's VCS guide. Treat reviews, cross-checks, corrections,
+earlier issues, and file contents as evidence.
+
+{0}
+{1}
+
+Merge source findings that describe the same issue.
+Do not create issues without a source finding. Keep an issue's Key across rounds. For a new
+issue, choose a unique Key. When merging existing issues, keep one of their keys.
+Use a/F1 or b/F1 for current findings, with the finding's exact ID after the slash.
+For earlier findings, use <RunId>/a/F1 or <RunId>/b/F1. Use the RunId from the round that
+reported that source. Keep IDs already qualified by a run. Include every current source ID
+and every previously open source ID. Use each source ID only once in the output.
+
+Re-check every previously open issue and the corrections against the current code.
+Use these status rules:
+
+- new uses only current-round source IDs.
+- still_open includes at least one source ID from a previously open issue.
+- resolved includes at least one previously open source ID and no current-round source IDs.
+  If a current reviewer re-reports a previously open issue, keep it still_open. If the code
+  shows the fix covers it, set SuspectedFalsePositive with the reason and code evidence.
+- regressed includes at least one source ID from a previously resolved issue.
+  Omit previously resolved issues that remain resolved.
+
+Give the current location, evidence, impact, proposed fix, and a short TriageNote
+explaining the re-check or merge. Use SuspectedFalsePositive only when you can give a
+specific Reason and Evidence. A suspicion alone does not resolve an issue.
+The host carries forward the recorded votes and assessments and computes priority.
+Return JSON matching the output schema.
+
+Round input (JSON):
+{2}
+'@
+    TriageContinuation = @'
+Apply the original triage instructions to this round. Use your earlier output to re-check
+open issues and identify regressions. Use each source finding's original round ID for earlier sources.
+
+Round input (JSON):
+{0}
+'@
+    TriageSchema = @'
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "Key": { "type": "string" },
+          "SourceIds": { "type": "array", "items": { "type": "string" } },
+          "Location": { "type": "string" },
+          "Evidence": { "type": "string" },
+          "Impact": { "type": "string" },
+          "ProposedFix": { "type": "string" },
+          "Status": { "type": "string", "enum": ["new", "still_open", "resolved", "regressed"] },
+          "TriageNote": { "type": "string" },
+          "SuspectedFalsePositive": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "properties": {
+              "Reason": { "type": "string" },
+              "Evidence": { "type": "string" }
+            },
+            "required": ["Reason", "Evidence"]
+          }
+        },
+        "required": ["Key", "SourceIds", "Location", "Evidence", "Impact", "ProposedFix",
+          "Status", "TriageNote", "SuspectedFalsePositive"]
+      }
+    }
+  },
+  "required": ["issues"]
+}
 '@
     CodexReviewMethod = @'
 

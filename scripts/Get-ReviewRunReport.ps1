@@ -11,39 +11,47 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'ReviewSession.ps1')
-$log = Get-Item -LiteralPath $Transcript
-$lines = @(Get-Content -LiteralPath $log.FullName -Encoding UTF8)
-$start = $null
-$truncated = $false
-$events = @(for ($i = 0; $i -lt $lines.Count; $i++) {
-    if ([string]::IsNullOrWhiteSpace($lines[$i])) { continue }
-    try {
-        $event = ConvertFrom-Json -InputObject $lines[$i]
-    } catch {
-        if ($start -and $i -eq $lines.Count - 1) {
-            $truncated = $true
-            break
-        }
-        throw
-    }
-    if (!$start -and $event.type -ceq 'workflow_start') {
-        if ($event.workflow_name -cne 'feature-review' -or $event.runner -cne 'powershell') {
-            throw 'Use the JSONL transcript of a PowerShell feature-review run.'
-        }
-        if ($event.version -ne 1) { throw "Unsupported PowerShell transcript version. Version=$($event.version)" }
-        $start = $event
-    }
-    $event
-})
-if (!$start) { throw 'The PowerShell transcript has no run start record.' }
-$runId = [guid]::Empty
-if (-not [guid]::TryParse($start.workflow_id, [ref]$runId)) { throw 'The run ID is missing or invalid.' }
-$done = $events | Where-Object type -eq 'workflow_complete' | Select-Object -Last 1
 $root = (Get-Item -LiteralPath $Workspace).FullName
 $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
-if (![string]::Equals($root, $start.workspace, $comparison)) {
-    throw "The run belongs to a different workspace. Workspace=$($start.workspace)"
+
+function Read-ReviewTranscript([string]$Path) {
+    $log = Get-Item -LiteralPath $Path
+    $lines = @(Get-Content -LiteralPath $log.FullName -Encoding UTF8)
+    $start = $null
+    $truncated = $false
+    $events = @(for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ([string]::IsNullOrWhiteSpace($lines[$i])) { continue }
+        try {
+            $event = ConvertFrom-Json -InputObject $lines[$i]
+        } catch {
+            if ($start -and $i -eq $lines.Count - 1) {
+                $truncated = $true
+                break
+            }
+            throw
+        }
+        if (!$start -and $event.type -ceq 'workflow_start') {
+            if ($event.workflow_name -cne 'feature-review' -or $event.runner -cne 'powershell') {
+                throw 'Use the JSONL transcript of a PowerShell feature-review run.'
+            }
+            if ($event.version -ne 1) { throw "Unsupported PowerShell transcript version. Version=$($event.version)" }
+            $start = $event
+        }
+        $event
+    })
+    if (!$start) { throw 'The PowerShell transcript has no run start record.' }
+    $runId = [guid]::Empty
+    if (![guid]::TryParse($start.workflow_id, [ref]$runId)) { throw 'The run ID is missing or invalid.' }
+    if (![string]::Equals($root, $start.workspace, $comparison)) {
+        throw "The run belongs to a different workspace. Workspace=$($start.workspace)"
+    }
+    @{ Path = $log.FullName; Start = $start; RunId = $runId.ToString('D'); Events = $events; Truncated = $truncated }
 }
+
+$current = Read-ReviewTranscript $Transcript
+$start = $current.Start
+$events = $current.Events
+$done = $events | Where-Object type -eq 'workflow_complete' | Select-Object -Last 1
 
 # Providers bill each kind of token at its own rate, so the report keeps them apart and gives no
 # combined input figure. The raw input count includes cache reads and cache writes; uncached
@@ -80,31 +88,128 @@ foreach ($node in $completedNodes) {
     if ($node.output) { $outputs[$node.step] = $node.output }
 }
 
-# Every finding carries the peer's verdict, so disputed and unassessed findings stay visible.
-# A lost cross-check output is not a peer decision, so it gets its own verdict.
-$findings = @(foreach ($origin in @('a', 'b')) {
-    $peer = if ($origin -eq 'a') { 'b' } else { 'a' }
-    $review = $outputs["review_$origin"]
-    $check = $outputs["cross_check_$peer"]
-    foreach ($finding in $review.findings) {
-        $assessments = @($check.assessments | Where-Object { $_.peer_id -ceq $finding.id })
-        $assessment = if ($assessments.Count -eq 1) { $assessments[0] }
-        $verdict = if ($assessment) { $assessment.verdict } elseif ($check) { 'not_assessed' } else { 'cross_check_unavailable' }
-        [pscustomobject]@{
-            Origin = "review_$origin"
-            AssessedBy = "cross_check_$peer"
-            Id = $finding.id
-            Location = $finding.location
-            Evidence = $finding.evidence
-            Impact = $finding.impact
-            ProposedFix = $finding.proposed_fix
-            ProposedPriority = $finding.priority
-            Verdict = $verdict
-            PeerPriority = $(if ($assessment) { $assessment.priority })
-            PeerRationale = $(if ($assessment) { $assessment.rationale })
+function Get-SourceFindings($Outputs) {
+    foreach ($origin in 'a', 'b') {
+        $peer = if ($origin -eq 'a') { 'b' } else { 'a' }
+        $check = $Outputs["cross_check_$peer"]
+        foreach ($finding in $Outputs["review_$origin"].findings) {
+            $matches = @($check.assessments | Where-Object { $_.peer_id -ceq $finding.id })
+            $assessment = if ($matches.Count -eq 1) { $matches[0] }
+            $verdict = if ($assessment) { $assessment.verdict }
+                elseif ($check) { 'not_assessed' }
+                else { 'cross_check_unavailable' }
+            $peerVote = switch -CaseSensitive ($verdict) {
+                'confirmed' { if ($assessment.priority -ceq 'unassigned') { $finding.priority } else { $assessment.priority } }
+                'disputed' { 'dispute' }
+                'needs_evidence' { 'needs_evidence' }
+            }
+            [pscustomobject]@{
+                Id = "$origin/$($finding.id)"
+                Location = $finding.location
+                Evidence = $finding.evidence
+                Impact = $finding.impact
+                ProposedFix = $finding.proposed_fix
+                Votes = @($finding.priority; if ($peerVote) { $peerVote })
+                Assessments = @([pscustomobject]@{
+                    Reviewer = "cross_check_$peer"
+                    Verdict = $verdict
+                    Priority = $assessment.priority
+                    Rationale = $assessment.rationale
+                })
+            }
         }
     }
-})
+}
+
+function Get-MedianPriority([string[]]$Votes) {
+    $rank = @{ needs_evidence = 0; dispute = 0; P3 = 1; P2 = 2; P1 = 3; P0 = 4 }
+    $ordered = @($Votes | Sort-Object { $rank[$_] })
+    $median = $ordered[[int][math]::Floor(($ordered.Count - 1) / 2)]
+    if ($median -eq 'needs_evidence' -and 'dispute' -in $Votes) { return 'dispute' }
+    $median
+}
+
+function ConvertTo-ReportFinding($Issue, $Sources) {
+    $votes = @($Sources | ForEach-Object Votes)
+    $completeVotes = @($Sources | Where-Object { $_.Votes.Count -ne 2 }).Count -eq 0
+    [pscustomobject]@{
+        Key = $Issue.Key
+        SourceIds = @($Issue.SourceIds)
+        Location = $Issue.Location
+        Evidence = $Issue.Evidence
+        Impact = $Issue.Impact
+        ProposedFix = $Issue.ProposedFix
+        Priority = $(if ($completeVotes) { Get-MedianPriority $votes })
+        Votes = $votes
+        Assessments = @($Sources | ForEach-Object Assessments)
+        Status = $Issue.Status
+        TriageNote = $Issue.TriageNote
+        SuspectedFalsePositive = $Issue.SuspectedFalsePositive
+    }
+}
+
+function Get-TriagedFindings($Issues, $CurrentSources, $PreviousOpenSourceIds) {
+    $sources = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    foreach ($source in $CurrentSources) { $sources.Add($source.Id, $source) }
+
+    $sourceIds = @($Issues | ForEach-Object SourceIds)
+    $neededRuns = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($id in $sourceIds) {
+        if ($id -match '^([0-9a-f-]{36})/[ab]/') { [void]$neededRuns.Add($Matches[1]) }
+    }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    [void]$seen.Add($current.RunId)
+    $path = $start.continue_from
+    while ($neededRuns.Count -and $path) {
+        $earlier = Read-ReviewTranscript $path
+        if (!$seen.Add($earlier.RunId)) { throw "The continuation history repeats a run. RunId=$($earlier.RunId)" }
+        if ($neededRuns.Remove($earlier.RunId)) {
+            $earlierOutputs = @{}
+            foreach ($node in $earlier.Events) {
+                if ($node.type -ceq 'node_complete') { $earlierOutputs[$node.step] = $node.output }
+            }
+            foreach ($source in Get-SourceFindings $earlierOutputs) {
+                $sources.Add("$($earlier.RunId)/$($source.Id)", $source)
+            }
+        }
+        $path = $earlier.Start.continue_from
+    }
+
+    $seenIds = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $keys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($issue in $Issues) {
+        if ([string]::IsNullOrWhiteSpace($issue.Key) -or !$keys.Add($issue.Key) -or !$issue.SourceIds.Count) {
+            throw 'Each triage issue needs a unique Key and at least one source ID.'
+        }
+        $issueSources = @(foreach ($id in $issue.SourceIds) {
+            if (!$id -or !$sources.ContainsKey($id)) { throw "Triage referenced unknown source ID '$id'." }
+            if (!$seenIds.Add($id)) { throw "Triage repeated source ID '$id'." }
+            $sources[$id]
+        })
+        $earlierIds = @($issue.SourceIds -cnotmatch '^[ab]/')
+        $openIds = @($earlierIds | Where-Object { $_ -cin $PreviousOpenSourceIds })
+        $statusProblem = switch -CaseSensitive ($issue.Status) {
+            'new' { if ($earlierIds.Count) { 'requires only current-round source IDs' } }
+            'still_open' { if (!$openIds.Count) { 'requires a previous open source ID' } }
+            'resolved' {
+                if ($earlierIds.Count -ne $issue.SourceIds.Count -or !$openIds.Count) {
+                    'requires a previous open source ID and no current-round source IDs'
+                }
+            }
+            'regressed' {
+                if ($earlierIds.Count -eq $openIds.Count) { 'requires an earlier source ID outside the previous open issues' }
+            }
+        }
+        if ($statusProblem) {
+            throw "Triage issue '$($issue.Key)' has status '$($issue.Status)', which $statusProblem."
+        }
+        ConvertTo-ReportFinding $issue $issueSources
+    }
+    $requiredIds = @($CurrentSources | ForEach-Object Id) + $PreviousOpenSourceIds
+    foreach ($id in $requiredIds) {
+        if ($id -and !$seenIds.Contains($id)) { throw "Triage omitted source ID '$id'." }
+    }
+}
 
 $steps = @(foreach ($node in $completedNodes) {
     $binding = $node.execution.binding
@@ -118,7 +223,8 @@ $steps = @(foreach ($node in $completedNodes) {
         RecordedUsd = $node.cost_usd
         EstimatedUsd = $null
         CostBasis = $null
-        FindingsCount = $(if ($outputs[$node.step] -and $expected[$node.step] -eq 'findings') { @($outputs[$node.step].findings).Count })
+        FindingsCount = $(if ($outputs[$node.step] -and $expected[$node.step] -eq 'findings') { @($outputs[$node.step].findings).Count }
+            elseif ($node.step -eq 'triage' -and $null -ne $node.output.issues) { @($node.output.issues).Count })
         AssessmentsCount = $(if ($outputs[$node.step] -and $expected[$node.step] -eq 'assessments') { @($outputs[$node.step].assessments).Count })
         UsageNote = $null
     }
@@ -127,14 +233,41 @@ $steps = @(foreach ($node in $completedNodes) {
 # Codex and agy report session-to-date tokens on resume, and Claude reports session-to-date cost.
 # Subtract the session's earlier turns so each resumed step shows its own usage.
 $problems = [Collections.Generic.List[string]]::new()
-if ($truncated) { $problems.Add('The final transcript record is incomplete. The report uses the complete records.') }
+if ($current.Truncated) { $problems.Add('The final transcript record is incomplete. The report uses the complete records.') }
 if (!$done) {
     $failures = @($events | Where-Object type -eq 'node_failed')
     foreach ($failure in $failures) { $problems.Add("$($failure.step): $($failure.message)") }
-    if (!$failures.Count -and !$truncated) {
+    if (!$failures.Count -and !$current.Truncated) {
         $failure = $events | Where-Object type -eq 'workflow_failed' | Select-Object -Last 1
         if ($failure) { $problems.Add($failure.message) } else { $problems.Add('The run has no completion event yet.') }
     }
+}
+$currentSources = @(Get-SourceFindings $outputs)
+$triageAvailable = $false
+$resolved = @()
+if ($outputs.triage -and $null -ne $outputs.triage.issues) {
+    try {
+        $triaged = @(Get-TriagedFindings $outputs.triage.issues $currentSources $nodesByStep.triage.previous_open_source_ids)
+        $findings = @($triaged | Where-Object Status -cne 'resolved')
+        $resolved = @($triaged | Where-Object Status -ceq 'resolved')
+        $triageAvailable = $true
+    } catch {
+        $problems.Add("Could not use triage output. $($_.Exception.Message) Returning unmerged findings.")
+    }
+} elseif ($done.status -eq 'completed') {
+    $failure = $events | Where-Object { $_.type -eq 'node_failed' -and $_.step -eq 'triage' } | Select-Object -Last 1
+    $detail = if ($failure) { " $($failure.message)" }
+    $problems.Add("Missing triage output. Returning unmerged findings.$detail")
+}
+if (!$triageAvailable) {
+    $findings = @(foreach ($source in $currentSources) {
+        $issue = @{
+            Key = "$($current.RunId)/$($source.Id)"; SourceIds = @($source.Id); Status = 'new'
+            Location = $source.Location; Evidence = $source.Evidence
+            Impact = $source.Impact; ProposedFix = $source.ProposedFix
+        }
+        ConvertTo-ReportFinding $issue @($source)
+    })
 }
 # A repeated ID leaves that finding not_assessed above.
 foreach ($origin in @('a', 'b')) {
@@ -183,6 +316,8 @@ foreach ($step in $steps) {
         Set-ResumedTurnUsage $step (Read-TokenUsage $review.tokens) $review.cost_usd $reviewStep
     } elseif ($step.Step -eq 'continue') {
         Set-ResumedTurnUsage $step (Read-TokenUsage $node.prior_tokens) $node.prior_cost_usd 'the earlier implementer turns'
+    } elseif ($step.Step -eq 'triage' -and ($node.resume_session_id -or $node.prior_tokens -or $null -ne $node.prior_cost_usd)) {
+        Set-ResumedTurnUsage $step (Read-TokenUsage $node.prior_tokens) $node.prior_cost_usd 'the earlier triage turns'
     } elseif ($step.Step -like 'review_*' -and ($node.prior_tokens -or $null -ne $node.prior_cost_usd)) {
         Set-ResumedTurnUsage $step (Read-TokenUsage $node.prior_tokens) $node.prior_cost_usd 'the earlier reviewer turns'
     }
@@ -327,20 +462,25 @@ $report = [ordered]@{
     Problems = @($problems)
     Steps = $steps
     Findings = $findings
+    Resolved = $resolved
     Implementer = $implementer
-    Transcript = $log.FullName
+    Transcript = $current.Path
 }
 if ($IncludeContinuation) {
     $report.ContinueFrom = $start.continue_from
     $report.ReviewerSessions = @{}
-    foreach ($side in 'a', 'b') {
-        $node = $nodesByStep["cross_check_$side"]
+    $report.TriageAvailable = $triageAvailable
+    $report.TriageSession = $null
+    foreach ($side in 'a', 'b', 'triage') {
+        $node = if ($side -eq 'triage') { $nodesByStep.triage } else { $nodesByStep["cross_check_$side"] }
         if (!$node) { continue }
         $binding = $node.execution.binding
-        $report.ReviewerSessions[$side] = @{
+        $session = @{
             Provider = $binding.provider; Model = $binding.model.requested; Effort = $binding.effort
             SessionId = $node.session_id; Tokens = $node.tokens; CostUsd = $node.cost_usd
         }
+        if ($side -eq 'triage') { $report.TriageSession = $session }
+        else { $report.ReviewerSessions[$side] = $session }
     }
 }
 $report | ConvertTo-Json -Depth 10

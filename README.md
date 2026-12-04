@@ -19,15 +19,14 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 
 * input: workspace, request, and optional run ID
    * implement: the feature or brief
-   * continue: the previous run ID, the corrections, and the open findings from earlier runs
-   * the request can list findings that are already triaged or fixed. Correction-round reviewers do not report a listed triaged finding again unless the change at its location makes it worse or new evidence appears, and they check each listed fix
+   * continue: the previous run ID, and the corrections
    * review only: optional feature brief
    * [ID] `FEATURE_REVIEW_IMPLEMENTER_PERMISSIONS=full-access` gives the implementer full access for implementation and correction rounds
 * output: one result
    * status: `findings_ready`, `implementer_blocked`, or `failed` with the cause
    * implementer: status, summary, assumptions, questions
-   * findings with duplicates merged: location, evidence, impact, proposed fix, priority (median of the votes), votes, assessments
-   * open findings from earlier runs: still open with the current location, or resolved
+   * `Findings`: one entry per open issue, with its key, source IDs, current location, evidence, impact, proposed fix, median priority, votes, assessments, status, triage note, and suspected false-positive flag
+   * `Resolved`: issues triage verified as resolved, with the same fields
 
 ## Flow
 
@@ -41,9 +40,7 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 * on the event:
    * read [5] `Get-ReviewRunReport.ps1`
    * implementer blocked → return its summary and questions
-   * merge duplicate findings
-   * re-check the open findings from earlier runs against the current code
-   * return the result
+   * present the report’s open and resolved issues
    * [D] timeline, token and cost breakdown, cost estimates, the command to ask the implementer
 
 ### [2] Invoke-FeatureReview.ps1 - pwsh script (launcher)
@@ -53,24 +50,26 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
    * [ID] rejects a second launch with the same run ID
    * [ID] writes `launch.json` and holds a lease while it runs
    * detects Plastic or git and builds the review scope guide
-   * continue mode: finds the implementer's session and the latest completed reviewer sessions in the run history
+   * continue mode: finds the implementer's session, the latest completed reviewer sessions, and the triage session from the last review round
    * runs [3] `Invoke-ReviewPipeline.ps1`
 
 ### [3] Invoke-ReviewPipeline.ps1 - pwsh script
 
-* reads `models.yaml` for `@implementer`, `@reviewer-a`, `@reviewer-b`
+* reads `models.yaml` for `@implementer`, `@reviewer-a`, `@reviewer-b`, and `@triage`
 * `implement` (fresh session) or `continue` (resumes the implementer's own session with the corrections)
 * [ID] defaults to `workspace-write` for the Codex implementer and `acceptEdits` for the Claude implementer
 * [ID] with full access enabled, uses `danger-full-access` for the Codex implementer and `bypassPermissions` for the Claude implementer
 * [ID] records the selected implementer policy in the step binding
-* [ID] a reviewer can run Gemini through Antigravity CLI (provider `agy`). It runs in agy's auto mode inside its terminal sandbox. Permission rules deny the file-writing tool, MCP tools, and web access. Commands are not restricted, so the read-only prompt keeps them from writing. The implementer cannot use agy
+* [ID] a reviewer can run Gemini through Antigravity CLI (provider `agy`). It runs in agy's auto mode inside its terminal sandbox. Permission rules deny the file-writing tool, MCP tools, and web access. Commands are not restricted, so the read-only prompt keeps them from writing. The implementer and triage use Codex or Claude
 * if the implementer returns `blocked`, stops; no reviews
-* `review_a` and `review_b` in parallel, read-only. Each starts fresh on the first review and resumes its own session on correction rounds. Each checks the full current change.
+* `review_a` and `review_b` in parallel, read-only. Each starts fresh on the first review and resumes its own session on correction rounds. Each checks the full current change. On continue, feature-review supplies the earlier open issues and the fixes from the corrections. Reviewers check each fix and report a listed open issue again only if the change makes it worse or they have new evidence.
 * `cross_check_a` and `cross_check_b` in parallel: each resumes its own reviewer session with the peer's findings and gives a verdict (`confirmed`, `disputed`, `needs_evidence`) and priority
-* Reviewers and cross-checkers avoid background or long-running commands. If a check would take longer, they say in the evidence what still needs to be measured.
+* `triage` starts after both cross-checks. It uses `@triage` and reads the current change, both reviews, both cross-checks, and any corrections. It merges duplicates and re-checks earlier open issues against the code.
+* Triage is read-only. Implementation and review-only runs start a new triage session. Continue resumes triage with the recorded provider, model, effort, and schema. If the preceding review round has no usable triage session, a fresh session receives earlier issues from the reports. A resumed session also receives these issues when its previous output was rejected.
+* Reviewers, cross-checkers, and triage avoid background or long-running commands. If a check would take longer, they say in the evidence what still needs to be measured.
 * [ID] sets `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` for every Claude step to disable background tasks, including auto-backgrounding of timed-out Bash commands in print mode.
 * [ID] accepts one or more successful Claude result events with the same valid session ID. The last event supplies structured output and cumulative cost. Token counters are summed across results and remain unreported if any required counter is missing. An error, non-success subtype, or invalid or mismatched session ID fails the step.
-* [ID] records `workflow_complete`
+* [ID] records `workflow_complete`. A triage failure still yields `findings_ready` when both reviews and cross-checks are present.
 
 ### [4] [ID] Watch-ReviewRun.ps1 - pwsh script (waiter)
 
@@ -81,8 +80,13 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 ### [5] Get-ReviewRunReport.ps1 - pwsh script (report)
 
 * reads the transcript
-* returns the implementer's answer, findings with verdicts, missing outputs, and problems
-* priority of a finding: the median of its votes, ranked P0 > P1 > P2 > P3 > dispute = needs_evidence; with an even count, the lower middle vote
+* returns the implementer's answer, open and resolved issues, missing review outputs, and problems
+* computes priority from all recorded source votes. Votes rank P0 > P1 > P2 > P3 > dispute = needs_evidence. An even count uses the lower middle vote. A tie between dispute and needs_evidence yields dispute.
+* copies votes and assessments from the source records, including earlier transcripts in the continuation history
+* lists missing or invalid triage output under `Problems` and returns the current source findings individually in the same report shape
+* checks that triage includes the current findings and earlier open sources. A `new` issue uses only current sources. A `still_open` issue needs a previous open source. A `resolved` issue needs a previous open source and cannot include a current source. Triage uses a previously resolved source for a `regressed` issue. The report checks for an earlier source outside the previous open issues.
+* keeps a re-reported open issue `still_open` with its votes. If triage verifies that the fix covers the current finding, it records the reason and evidence in `SuspectedFalsePositive`.
+* keeps a completed triage turn's usage and session for continuation even if its output fails these checks
 * [D] steps, timings, token usage, costs, resume command
 * [D] each step's cost: the provider's record, or an estimate from `prices.json` (USD per million tokens by model) when the provider records none
 
@@ -98,7 +102,7 @@ Each run writes to `$HOME/.feature-review/runs/<run ID>/`.
 |---|---|---|
 | `lease` | [ID] | Held while the launcher runs. Its release is the completion signal. It also blocks a second launch with the same ID. |
 | `launch.json` | [ID] | Shows the launcher started. Holds the workspace and mode the outcome check needs. |
-| `transcript.jsonl` | Flow | Step outputs and session IDs. The report and continue mode read it. |
+| `transcript.jsonl` | Flow | Step outputs and session IDs, including triage. The report follows continuation links to retrieve earlier source votes and assessments. |
 | Usage and timing fields in the transcript | [D] | The report uses them for timing and per-turn usage, including across correction rounds. |
 | `terminal.json` | [ID] | Verified outcome. Lets a reattach replay the event. |
 | `<step>/schema.json` | [ID] | Codex and agy read the output schema from a file. |
@@ -113,8 +117,5 @@ Disk writes cost almost nothing. The cost is in agents reading and reporting the
 
 The code does not match this README yet:
 
-- The report gives each finding the peer's verdict and priority, not the median priority. implement-ticket computes the median.
-- The skill does not merge duplicates or re-check open findings from earlier runs.
 - On Codex, the waiter runs with bounded 55-second timeouts and is repeated, which is polling.
 - There is no release or debug mode. The skill's protocol always includes the timeline and budget.
-- The `@triage` alias in `models.yaml` is not used.

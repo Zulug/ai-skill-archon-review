@@ -1,6 +1,6 @@
 # More than two reviewers
 
-Status: design, not implemented. The pipeline runs two reviewers today.
+The pipeline uses two reviewers today. The priority and duplicate rules also apply to the two-reviewer pipeline.
 
 ## Cross-check volume
 
@@ -20,8 +20,8 @@ and each peer votes its cross-check verdict.
 - With an even number of votes, the lower of the two middle votes wins.
 - When the median is `dispute` or `needs_evidence`, the report says which. A tie between the
   two is reported as `dispute`.
-- If any cross-check output is missing, the priority is unknown. The run reports lost
-  evidence instead of voting with fewer reviewers.
+- If a required assessment is missing, the priority is unknown. The report preserves the
+  available votes and identifies the missing verdict.
 
 | Votes | Priority |
 |---|---|
@@ -35,26 +35,44 @@ and each peer votes its cross-check verdict.
 | P1 + P3 (two reviewers) | P3 |
 | P1 + dispute (two reviewers) | dispute |
 
-The fix threshold is a median of P0–P2. With two reviewers this matches the current rule:
-the peer confirms and both rate the finding P0–P2. The report groups findings by the median:
-P0–P3 is agreed, and `dispute` or `needs_evidence` needs the user's decision.
+The fix threshold for an open issue is a median of P0–P2. For a finding with two votes, the
+peer must confirm and both votes must be P0–P2. Priorities of `dispute` and `needs_evidence`
+need the user's decision.
 
 ## Duplicates
 
-Several reviewers often find the same issue, and a reviewer then assesses another's version of
-its own finding. A `duplicate` verdict names the assessor's matching finding. It counts as
-agreement found independently: the assessor votes its own finding's priority, and the report
-merges the duplicates into one issue.
+Triage merges findings that describe the same issue. It keeps every current and previously
+open source ID and re-checks open issues against the current code each round. The report
+pools every vote from every source finding and applies the same median rule to the entire
+pool. It preserves the recorded assessments. Triage supplies no votes.
+
+Current source IDs use `a/F1` or `b/F1`. Earlier source IDs use the original run ID as a
+prefix, such as `<RunId>/a/F1`. The report follows the continuation history to read
+the original votes and assessments.
+
+`Findings` holds open issues with status `new`, `still_open`, or `regressed`. Issues
+verified as `resolved` appear in `Resolved`.
+
+- `new` uses only current sources.
+- `still_open` needs a previous open source.
+- `resolved` needs a previous open source and cannot include a current source.
+- `regressed` uses a previously resolved source. The report checks for an earlier source
+  outside the previous open issues.
+
+## Suspected false positives
+
+If a current reviewer re-reports a previously open issue, triage keeps it `still_open` with
+its votes. When triage verifies that the fix covers the current finding, it sets
+`SuspectedFalsePositive` with the reason and evidence. The flag informs the caller and
+user. The fix rule remains a median of P0–P2 for open issues.
 
 ## Orchestration changes
 
 - Add a review step and a cross-check step per reviewer. Every cross-check depends on every
   review, so the slowest review gates the cross-checks.
-- Replace the reviewer pairs with lists: each cross-check step's single peer review, the report's `review_a`/`review_b` mapping, and the single `Verdict` and
-  `PeerPriority` per finding, which become per-peer votes plus the median.
+- Replace each cross-check step's single peer review and the report's `review_a`/`review_b` mapping with lists.
 - Prefix finding IDs with their reviewer, such as `b/F1`, because each reviewer chooses its
   own IDs. Each cross-check must assess every peer finding exactly once.
-- implement-ticket's fix rule becomes the median threshold.
 
 ## Independence and cost
 

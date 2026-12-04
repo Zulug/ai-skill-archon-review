@@ -31,9 +31,11 @@ The launcher and scripts require PowerShell 7.3 or later.
 
 implement-ticket's `scripts/Get-RoundFindings.ps1` consumes JSON from [scripts/Get-ReviewRunReport.ps1](scripts/Get-ReviewRunReport.ps1). It reads `RunId`, `Completed`, `Transcript`, `Problems`, `MissingReviewOutputs`, `Implementer`, and `Findings`. The whole `Implementer` object is part of the contract and passes through unchanged. The round loop uses `Status` and `Questions`. The handover uses `Summary`, `Assumptions`, and `Questions`.
 
-For each finding in the current two-reviewer report, the consumer reads `Origin`, `AssessedBy`, `Id`, `Location`, `Evidence`, `Impact`, `ProposedFix`, `ProposedPriority`, `Verdict`, `PeerPriority`, and `PeerRationale`. The consumer also accepts findings with a precomputed `Priority`. For that shape it reads `Key`, `Location`, `Evidence`, `Impact`, `ProposedFix`, `Priority`, `Votes`, and `Assessments`.
+`Findings` contains open issues. Each entry has `Key`, `Location`, `Evidence`, `Impact`, `ProposedFix`, `Priority`, `Votes`, `Assessments`, `SourceIds`, `Status`, `TriageNote`, and `SuspectedFalsePositive`. Assessment entries have `Reviewer`, `Verdict`, `Priority`, and `Rationale`. `Resolved` contains resolved issues in the same shape. Missing triage output appears under `Problems` and the report returns individual source findings in `Findings`.
 
-The fix rule is defined under "Priority of a finding" in [docs/multi-reviewer-design.md](docs/multi-reviewer-design.md): implement-ticket fixes a finding when the median of its votes is P0–P2.
+The fix rule is defined under "Priority of a finding" in [docs/multi-reviewer-design.md](docs/multi-reviewer-design.md). implement-ticket fixes open issues when the median of their votes is P0–P2. The suspected false-positive flag is informational.
+
+IMP-3 updates implement-ticket to use the precomputed shape, read `Status`, `SourceIds`, `Resolved`, and `SuspectedFalsePositive`, and leave the open issues and fixes lists to feature-review.
 
 Changes to the report contract or fix rule need a matching change in implement-ticket. Agents in a pipeline run edit only this workspace. If your change affects the report contract or fix rule, name the matching implement-ticket change in your summary or questions. The user makes it in a separate run in the implement-ticket repository.
 
@@ -41,7 +43,7 @@ Changes to the report contract or fix rule need a matching change in implement-t
 
 Preserve prompt-cache reuse when changing the pipeline. The initial implementer and the first independent reviews start fresh. A zero cache read on the first model request is expected only for these fresh sessions. Fresh sessions can also hit an existing cache.
 
-Each correction resumes the original implementer session. Later reviews and each cross-check resume their own reviewer sessions. Keep the provider, model, effort, tool settings, and output schema consistent across turns.
+Each correction resumes the original implementer session. Later reviews and each cross-check resume their own reviewer sessions. Continue resumes the previous triage session when available. Keep the provider, model, effort, tool settings, and output schema consistent across turns.
 
 In pipeline tests, use provider logs to check the first model request of each turn. Record the step, session ID, cached input tokens, and total input tokens for that request. Every continuation and cross-check should read cached input on its first request. Report a zero as a cache miss even if later requests hit. Report missing request-level counters as an unverified check.
 

@@ -48,6 +48,15 @@ function Get-AgyExecutable {
         Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
 
+function Get-ReviewProviderExecutable([string]$Provider) {
+    switch -CaseSensitive ($Provider) {
+        'codex' { Get-CodexExecutable }
+        'claude' { Get-ClaudeExecutable }
+        'agy' { Get-AgyExecutable }
+        default { throw "Unsupported provider. Provider=$Provider" }
+    }
+}
+
 # Reviewer permissions for agy. The file-writing tool, MCP tools, and web access are denied.
 # Commands run in auto mode, so the read-only prompt is what keeps them from writing.
 $script:AgyReviewerSettings = ConvertTo-Json -Compress -Depth 5 -InputObject @{

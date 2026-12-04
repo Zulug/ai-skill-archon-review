@@ -32,7 +32,37 @@ function Get-ReviewContinuation([string]$Transcript, [string]$Workspace) {
             $reviewers[$side] = $session
         }
     }
-    @{ SourceImplementer = $implementer; SourceReviewers = $reviewers }
+    $triage = $source.TriageSession
+    $triageNeedsEarlierIssues = !$source.TriageAvailable
+    $id = [guid]::Empty
+    if ($triage.Provider -cnotin @('codex', 'claude') -or !$triage.Model -or !$triage.Effort -or
+        ![guid]::TryParseExact($triage.SessionId, 'D', [ref]$id) -or $id -eq [guid]::Empty) {
+        $triage = $null
+    }
+
+    $open = [Collections.Generic.List[object]]::new()
+    $resolved = @()
+    while ($source) {
+        foreach ($issue in @($source.Findings) + @($source.Resolved)) {
+            $issue.SourceIds = @(foreach ($sourceId in $issue.SourceIds) {
+                if ($sourceId -cmatch '^[ab]/') { "$($source.RunId)/$sourceId" } else { $sourceId }
+            })
+        }
+        $open.AddRange([object[]]$source.Findings)
+        if ($source.TriageAvailable) {
+            $resolved = @($source.Resolved)
+            break
+        }
+        # A fallback report has only this round's findings. Keep earlier open issues too.
+        if (!$source.ContinueFrom) { break }
+        $source = & $report -Transcript $source.ContinueFrom -Workspace $Workspace -IncludeContinuation | ConvertFrom-Json
+        if (!$seen.Add($source.RunId)) { throw "The continuation history repeats a run. RunId=$($source.RunId)" }
+    }
+    @{
+        SourceImplementer = $implementer; SourceReviewers = $reviewers; SourceTriage = $triage
+        TriageNeedsEarlierIssues = $triageNeedsEarlierIssues
+        PreviousOpen = @($open); PreviousResolved = $resolved
+    }
 }
 
 function Get-ReviewRunPaths([guid]$RunId, [string]$EvidenceRoot) {
@@ -188,6 +218,7 @@ function Get-ReviewTerminalEvent($Run) {
                         -Workspace $launch.Workspace | ConvertFrom-Json
                     if ($report.Completed -and $last.status -eq 'blocked' -and $report.Implementer.Status -eq 'blocked') {
                         $type = 'implementer_blocked'
+                    # Missing triage is reported in Problems. Unmerged review findings are still ready.
                     } elseif ($report.Completed -and $last.status -eq 'completed' -and
                         ($launch.Mode -eq 'review' -or $report.Implementer.Status -eq 'implemented') -and
                         !$report.MissingReviewOutputs.Count) {
