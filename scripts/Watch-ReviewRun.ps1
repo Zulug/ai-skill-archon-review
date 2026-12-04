@@ -23,5 +23,5 @@ do {
     if ($delay -gt 0) { Start-Sleep -Milliseconds $delay }
 } while (!$TimeoutSeconds -or $clock.Elapsed.TotalSeconds -lt $TimeoutSeconds)
 
-# Check once more for an outcome published during the last wait.
+# Replay the persisted terminal JSON, including failure details, after the last wait.
 Get-ReviewTerminalEvent $run

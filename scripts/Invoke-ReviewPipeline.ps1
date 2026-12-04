@@ -75,6 +75,9 @@ function Close-ReviewStep($Step) {
 }
 
 function Start-ReviewStep([hashtable]$Spec) {
+    if ([string]::IsNullOrWhiteSpace($Spec.Prompt) -or [string]::IsNullOrWhiteSpace($Spec.Schema)) {
+        throw "The prompt or output schema for $($Spec.Id) is missing."
+    }
     $directory = Join-Path $runDirectory $Spec.Id
     [void][IO.Directory]::CreateDirectory($directory)
     $schemaPath = Join-Path $directory 'schema.json'
@@ -96,6 +99,7 @@ function Start-ReviewStep([hashtable]$Spec) {
     $step = @{
         Spec = $Spec; Started = $started; Binding = $binding
         StdoutPath = Join-Path $directory 'stdout.jsonl'
+        StderrPath = Join-Path $directory 'stderr.log'
     }
     try {
         $executable = if ($executables.ContainsKey($Spec.Provider)) { $executables[$Spec.Provider] }
@@ -106,8 +110,9 @@ function Start-ReviewStep([hashtable]$Spec) {
             -FullAccess:($Spec.ImplementerPermissions -ceq 'full-access')
         $info = New-ReviewProviderProcessInfo $Spec.Provider $executable $arguments $Workspace
         $step.StdoutFile = [IO.File]::Open($step.StdoutPath, 'CreateNew', 'Write', 'Read')
-        $step.StderrFile = [IO.File]::Open((Join-Path $directory 'stderr.log'), 'CreateNew', 'Write', 'Read')
+        $step.StderrFile = [IO.File]::Open($step.StderrPath, 'CreateNew', 'Write', 'Read')
         $step.Process = [Diagnostics.Process]::Start($info)
+        $Run.ProviderStarted = $true
         $step.Completion = [Threading.Tasks.Task]::WhenAll([Threading.Tasks.Task[]]@(
             $step.Process.WaitForExitAsync()
             $step.Process.StandardOutput.BaseStream.CopyToAsync($step.StdoutFile)
@@ -122,27 +127,53 @@ function Start-ReviewStep([hashtable]$Spec) {
         }
         $step
     } catch {
-        Close-ReviewStep $step
+        $errorRecord = $_
+        try {
+            # A CLI can exit before it reads stdin. Keep its failure evidence in that case.
+            if ($step.Process -and ($step.Process.HasExited -or $step.Process.WaitForExit(250))) {
+                if ($step.Completion) {
+                    try { [void]$step.Completion.GetAwaiter().GetResult() } catch { Write-Verbose $_.Exception.Message }
+                }
+                $step.StdoutFile.Dispose()
+                $step.StderrFile.Dispose()
+                $errorRecord.Exception.Data['ReviewFailure'] = Get-ReviewStepFailure $step $errorRecord.Exception.Message
+            } elseif ($step.Process) {
+                $errorRecord.Exception.Data['ReviewFailure'] = @{ reason = 'interrupted'; message = $errorRecord.Exception.Message }
+            }
+        } finally {
+            Close-ReviewStep $step
+        }
         throw
     }
+}
+
+function Get-ReviewStepFailure($Step, [string]$Message) {
+    Get-ReviewProviderFailure -Provider $Step.Spec.Provider -Model $Step.Spec.Model `
+        -Response ([IO.File]::ReadAllText($Step.StdoutPath)) -Stderr ([IO.File]::ReadAllText($Step.StderrPath)) `
+        -ExitCode $Step.Process.ExitCode -FailedAt $Step.Process.ExitTime.ToUniversalTime() -FallbackMessage $Message
 }
 
 function Receive-ReviewStep($Step) {
     [void]$Step.Completion.GetAwaiter().GetResult()
     $Step.StdoutFile.Dispose()
     $Step.StderrFile.Dispose()
-    if ($Step.Process.ExitCode -ne 0) {
-        throw "$($Step.Spec.Provider) exited with code $($Step.Process.ExitCode). See $($Step.Spec.Id)/stderr.log and stdout.jsonl."
-    }
-    $response = Get-Content -LiteralPath $Step.StdoutPath -Raw -Encoding UTF8
     $spec = $Step.Spec
-    $turn = ConvertFrom-ReviewProviderTurn $spec.Provider $response $spec.SessionId
-    $json = ConvertTo-Json -InputObject $turn.Result -Compress -Depth 20
-    if (!(Test-Json -Json $json -Schema $spec.Schema -ErrorAction SilentlyContinue)) {
-        throw "$($spec.Provider) output failed schema validation. See $($spec.Id)/stdout.jsonl."
-    }
-    if ($spec.WriteAccess -and [string]::IsNullOrWhiteSpace($turn.Result.summary)) {
-        throw 'The implementer returned an empty summary.'
+    $response = [IO.File]::ReadAllText($Step.StdoutPath)
+    try {
+        if ($Step.Process.ExitCode -ne 0) {
+            throw "$($spec.Provider) exited with code $($Step.Process.ExitCode). See $($spec.Id)/stderr.log and stdout.jsonl."
+        }
+        $turn = ConvertFrom-ReviewProviderTurn $spec.Provider $response $spec.SessionId
+        $json = ConvertTo-Json -InputObject $turn.Result -Compress -Depth 20
+        if (!(Test-Json -Json $json -Schema $spec.Schema -ErrorAction SilentlyContinue)) {
+            throw "$($spec.Provider) output failed schema validation. See $($spec.Id)/stdout.jsonl."
+        }
+        if ($spec.WriteAccess -and [string]::IsNullOrWhiteSpace($turn.Result.summary)) {
+            throw 'The implementer returned an empty summary.'
+        }
+    } catch {
+        $_.Exception.Data['ReviewFailure'] = Get-ReviewStepFailure $Step $_.Exception.Message
+        throw
     }
     $record = @{
         step = $spec.Id; execution = @{ binding = $Step.Binding }; evidence = $spec.Id
@@ -160,14 +191,19 @@ function Receive-ReviewStep($Step) {
 function Invoke-ReviewSteps([hashtable[]]$Specs, [switch]$Optional) {
     $active = [Collections.Generic.List[hashtable]]::new()
     $results = @{}
-    $failed = [Collections.Generic.List[string]]::new()
+    $failed = [Collections.Generic.List[hashtable]]::new()
     try {
         foreach ($spec in $Specs) {
             try {
                 $active.Add((Start-ReviewStep $spec))
             } catch {
-                $failed.Add($spec.Id)
-                Write-ReviewRunRecord $Run 'node_failed' @{ step = $spec.Id; message = $_.Exception.Message }
+                $failure = $_.Exception.Data['ReviewFailure']
+                if (!$failure) { $failure = @{ reason = 'setup'; message = $_.Exception.Message } }
+                $failure.step = $spec.Id
+                $failure.provider = $spec.Provider
+                $failure.model = $spec.Model
+                $failed.Add($failure)
+                Write-ReviewRunRecord $Run 'node_failed' $failure
             }
         }
         while ($active.Count) {
@@ -177,14 +213,25 @@ function Invoke-ReviewSteps([hashtable[]]$Specs, [switch]$Optional) {
             try {
                 $results[$step.Spec.Id] = Receive-ReviewStep $step
             } catch {
-                $failed.Add($step.Spec.Id)
-                Write-ReviewRunRecord $Run 'node_failed' @{ step = $step.Spec.Id; message = $_.Exception.Message }
+                $failure = $_.Exception.Data['ReviewFailure']
+                if (!$failure) { $failure = @{ reason = 'interrupted'; message = $_.Exception.Message } }
+                $failure.step = $step.Spec.Id
+                $failure.provider = $step.Spec.Provider
+                $failure.model = $step.Spec.Model
+                $failed.Add($failure)
+                Write-ReviewRunRecord $Run 'node_failed' $failure
             } finally {
                 $active.RemoveAt($index)
                 Close-ReviewStep $step
             }
         }
-        if ($failed.Count -and !$Optional) { throw "Failed steps: $($failed -join ', '). See $transcript." }
+        if ($failed.Count -and !$Optional) {
+            $failure = Select-ReviewStepFailure $failed
+            $exception = [InvalidOperationException]::new(
+                "$($failure.step): $($failure.reason): $($failure.message) See $transcript.")
+            $exception.Data['ReviewFailure'] = $failure
+            throw $exception
+        }
         $results
     } finally {
         foreach ($step in $active) { Close-ReviewStep $step }
@@ -197,6 +244,23 @@ function Resolve-ReviewExecutable([string]$Provider) {
         throw "Install the $Provider CLI or set $($Provider.ToUpperInvariant())_BIN_PATH to its executable."
     }
     $executable
+}
+
+function Write-ReviewStepSetupFailure([string]$Step, $Binding, [System.Management.Automation.ErrorRecord]$Failure) {
+    $record = @{
+        step = $Step; reason = 'setup'; message = $Failure.Exception.Message
+        provider = $Binding.Provider; model = $Binding.Model
+    }
+    Write-ReviewRunRecord $Run 'node_failed' $record
+    $Failure.Exception.Data['ReviewFailure'] = $record
+}
+
+function Assert-ReviewPromptEntries([hashtable]$Prompts, [string[]]$Names) {
+    foreach ($name in $Names) {
+        if ($Prompts[$name] -isnot [string] -or [string]::IsNullOrWhiteSpace($Prompts[$name])) {
+            throw "FeatureReviewPrompts.psd1 requires a nonblank '$name' entry."
+        }
+    }
 }
 
 $lease = $null
@@ -238,7 +302,16 @@ try {
     Write-ReviewRunStart $Run $launch $VcsGuide $reviewerLetters $reviewerModels
     $executables = @{}
     foreach ($provider in @($models.Values.Provider | Sort-Object -Unique)) {
-        $executables[$provider] = Resolve-ReviewExecutable $provider
+        try {
+            $executables[$provider] = Resolve-ReviewExecutable $provider
+        } catch {
+            $alias = if ($models.implementer.Provider -eq $provider) { 'implementer' }
+                else { $reviewerLetters | Where-Object { $reviewerModels[$_].Provider -eq $provider } | Select-Object -First 1 }
+            $step = if ($alias -eq 'implementer') { $Mode } else { "review_$alias" }
+            $binding = if ($alias -eq 'implementer') { $models.implementer } else { $reviewerModels[$alias] }
+            Write-ReviewStepSetupFailure $step $binding $_
+            throw
+        }
     }
     $prompts = Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'FeatureReviewPrompts.psd1')
 
@@ -248,16 +321,22 @@ try {
         if ($implementerPermissions -cnotin @('default', 'full-access')) {
             throw 'Set FEATURE_REVIEW_IMPLEMENTER_PERMISSIONS to default or full-access.'
         }
-        $implementation = $models.implementer + @{
-            Id = $Mode; WriteAccess = $true; Schema = $prompts.ImplementSchema; SessionId = [guid]::Empty
-            ImplementerPermissions = $implementerPermissions
-            Prompt = $prompts.Implement -f $Feature, $prompts.ImplementRules, $prompts.SearchRules
-        }
-        if ($Mode -eq 'continue') {
-            $implementation.Prompt = $prompts.Continue -f $Corrections, $prompts.ImplementRules, $prompts.SearchRules
-            $implementation.SessionId = [guid]::ParseExact($SourceImplementer.SessionId, 'D')
-            $implementation.PriorTokens = $SourceImplementer.SessionUsage.Tokens
-            $implementation.PriorCostUsd = $SourceImplementer.SessionUsage.CostUsd
+        try {
+            Assert-ReviewPromptEntries $prompts @($Mode, 'ImplementSchema', 'ImplementRules', 'SearchRules')
+            $request = if ($Mode -eq 'continue') { $Corrections } else { $Feature }
+            $implementation = $models.implementer + @{
+                Id = $Mode; WriteAccess = $true; Schema = $prompts.ImplementSchema; SessionId = [guid]::Empty
+                ImplementerPermissions = $implementerPermissions
+                Prompt = $prompts[$Mode] -f $request, $prompts.ImplementRules, $prompts.SearchRules
+            }
+            if ($Mode -eq 'continue') {
+                $implementation.SessionId = [guid]::ParseExact($SourceImplementer.SessionId, 'D')
+                $implementation.PriorTokens = $SourceImplementer.SessionUsage.Tokens
+                $implementation.PriorCostUsd = $SourceImplementer.SessionUsage.CostUsd
+            }
+        } catch {
+            Write-ReviewStepSetupFailure $Mode $models.implementer $_
+            throw
         }
         $implementer = (Invoke-ReviewSteps @($implementation))[$Mode]
         if ($implementer.Result.status -eq 'blocked') {
@@ -267,46 +346,62 @@ try {
         }
     }
 
-    $reviewContinuation = if ($Mode -eq 'continue') {
-        $openJson = ConvertTo-Json -InputObject $PreviousOpen -Depth 20
-        $prompts.ReviewContinuation -f $openJson, $Corrections
-    }
-    $reviewSpecs = foreach ($side in $reviewerLetters) {
-        $reviewer = $models["reviewer-$side"]
-        $reviewMethod = if ($reviewer.Provider -ceq 'codex') {
-            $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
-            $prompts.CodexReviewMethod -f (Join-Path $codexHome 'skills/.system/review-agent/SKILL.md')
+    $side = $reviewerLetters[0]
+    try {
+        Assert-ReviewPromptEntries $prompts @('Review', 'ReviewSchema', 'ReadOnly', 'SearchRules')
+        $reviewContinuation = if ($Mode -eq 'continue') {
+            Assert-ReviewPromptEntries $prompts 'ReviewContinuation'
+            $openJson = ConvertTo-Json -InputObject $PreviousOpen -Depth 20
+            $prompts.ReviewContinuation -f $openJson, $Corrections
         }
-        $spec = $reviewer + @{
-            Id = "review_$side"; Schema = $prompts.ReviewSchema
-            Prompt = $prompts.Review -f $Feature, $VcsGuide, $prompts.ReadOnly, $prompts.SearchRules, $reviewMethod
-            SessionId = [guid]::Empty; WriteAccess = $false
+        $reviewSpecs = foreach ($side in $reviewerLetters) {
+            $reviewer = $reviewerModels[$side]
+            $reviewMethod = if ($reviewer.Provider -ceq 'codex') {
+                Assert-ReviewPromptEntries $prompts 'CodexReviewMethod'
+                $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+                $prompts.CodexReviewMethod -f (Join-Path $codexHome 'skills/.system/review-agent/SKILL.md')
+            }
+            $spec = $reviewer + @{
+                Id = "review_$side"; Schema = $prompts.ReviewSchema
+                Prompt = $prompts.Review -f $Feature, $VcsGuide, $prompts.ReadOnly, $prompts.SearchRules, $reviewMethod
+                SessionId = [guid]::Empty; WriteAccess = $false
+            }
+            $session = $SourceReviewers[$side]
+            if ($reviewContinuation) { $spec.Prompt = $reviewContinuation + "`n`n" + $spec.Prompt }
+            if ($session.SessionId) {
+                $spec.SessionId = [guid]$session.SessionId
+                $spec.PriorTokens = $session.Tokens
+                $spec.PriorCostUsd = $session.CostUsd
+            }
+            $spec
         }
-        $session = $SourceReviewers[$side]
-        if ($reviewContinuation) { $spec.Prompt = $reviewContinuation + "`n`n" + $spec.Prompt }
-        if ($session.SessionId) {
-            $spec.SessionId = [guid]$session.SessionId
-            $spec.PriorTokens = $session.Tokens
-            $spec.PriorCostUsd = $session.CostUsd
-        }
-        $spec
+    } catch {
+        Write-ReviewStepSetupFailure "review_$side" $reviewerModels[$side] $_
+        throw
     }
     $reviews = Invoke-ReviewSteps $reviewSpecs
-    $crossCheckSpecs = foreach ($side in $reviewerLetters) {
-        $peerFindings = @(foreach ($peer in $reviewerLetters -cne $side) {
-            foreach ($finding in $reviews["review_$peer"].Result.findings) {
-                [pscustomobject]@{
-                    id = "$peer/$($finding.id)"; location = $finding.location; evidence = $finding.evidence
-                    impact = $finding.impact; proposed_fix = $finding.proposed_fix; priority = $finding.priority
+    try {
+        $side = $reviewerLetters[0]
+        Assert-ReviewPromptEntries $prompts 'CrossCheck'
+        $crossCheckSpecs = foreach ($side in $reviewerLetters) {
+            $peerFindings = @(foreach ($peer in $reviewerLetters -cne $side) {
+                foreach ($finding in $reviews["review_$peer"].Result.findings) {
+                    [pscustomobject]@{
+                        id = "$peer/$($finding.id)"; location = $finding.location; evidence = $finding.evidence
+                        impact = $finding.impact; proposed_fix = $finding.proposed_fix; priority = $finding.priority
+                    }
                 }
+            })
+            $peerJson = ConvertTo-Json -InputObject $peerFindings -Depth 20
+            $reviewerModels[$side] + @{
+                Id = "cross_check_$side"
+                Prompt = $prompts.CrossCheck -f $prompts.ReadOnly, $prompts.SearchRules, $peerJson
+                Schema = $prompts.ReviewSchema; SessionId = [guid]$reviews["review_$side"].SessionId; WriteAccess = $false
             }
-        })
-        $peerJson = ConvertTo-Json -InputObject $peerFindings -Depth 20
-        $models["reviewer-$side"] + @{
-            Id = "cross_check_$side"
-            Prompt = $prompts.CrossCheck -f $prompts.ReadOnly, $prompts.SearchRules, $peerJson
-            Schema = $prompts.ReviewSchema; SessionId = [guid]$reviews["review_$side"].SessionId; WriteAccess = $false
         }
+    } catch {
+        Write-ReviewStepSetupFailure "cross_check_$side" $reviewerModels[$side] $_
+        throw
     }
     $crossChecks = Invoke-ReviewSteps $crossCheckSpecs
     try {
@@ -320,6 +415,8 @@ try {
             (Get-ReviewModels $modelAliases @('triage')).triage
         }
         if ($triageBinding.Provider -cnotin @('codex', 'claude')) { throw 'Triage requires Codex or Claude.' }
+        $triageTemplate = if ($SourceTriage) { 'TriageContinuation' } else { 'Triage' }
+        Assert-ReviewPromptEntries $prompts @($triageTemplate, 'TriageSchema', 'TriageEvidenceResults')
         $roundInput = [ordered]@{
             RunId = $Run.RunId; VcsGuide = $VcsGuide; Corrections = $Corrections
             EvidenceResults = $implementer.Result.evidence_results
@@ -339,26 +436,33 @@ try {
             $roundInput.PreviousIssuesNote = 'The previous triage output was rejected. Use PreviousOpen and PreviousResolved as the earlier issue lists for this round.'
         }
         $inputJson = ConvertTo-Json -InputObject $roundInput -Depth 20
+        $triagePrompt = if ($SourceTriage) {
+            $prompts.TriageContinuation -f $inputJson, $prompts.TriageEvidenceResults
+        } else {
+            $prompts.Triage -f $prompts.ReadOnly, $prompts.SearchRules, $inputJson, $prompts.TriageEvidenceResults
+        }
         $triageSpec = $triageBinding + @{
             Id = 'triage'; Schema = $prompts.TriageSchema; WriteAccess = $false
             SessionId = [guid]::Empty
-            Prompt = $prompts.Triage -f $prompts.ReadOnly, $prompts.SearchRules, $inputJson, $prompts.TriageEvidenceResults
+            Prompt = $triagePrompt
             PreviousOpenSourceIds = @($PreviousOpen | ForEach-Object SourceIds)
         }
         if ($SourceTriage) {
-            $triageSpec.Prompt = $prompts.TriageContinuation -f $inputJson, $prompts.TriageEvidenceResults
             $triageSpec.SessionId = [guid]$SourceTriage.SessionId
             $triageSpec.PriorTokens = $SourceTriage.Tokens
             $triageSpec.PriorCostUsd = $SourceTriage.CostUsd
         }
         $null = Invoke-ReviewSteps @($triageSpec) -Optional
     } catch {
-        Write-ReviewRunRecord $Run 'node_failed' @{ step = 'triage'; message = $_.Exception.Message }
+        Write-ReviewRunRecord $Run 'node_failed' @{
+            step = 'triage'; reason = 'setup'; message = $_.Exception.Message
+            provider = $triageBinding.Provider; model = $triageBinding.Model
+        }
     }
     Write-ReviewRunRecord $Run 'workflow_complete' @{ status = 'completed' } -Durable
     Write-Host '[workflow] Completed feature-review'
 } catch {
-    if ($lease) { Write-ReviewRunFailure $Run $launch $_.Exception.Message }
+    if ($lease) { Write-ReviewRunFailure $Run $launch $_.Exception.Message $_.Exception.Data['ReviewFailure'] }
     throw
 } finally {
     if ($lease) { $lease.Dispose() }

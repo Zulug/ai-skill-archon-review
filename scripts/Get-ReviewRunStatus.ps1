@@ -46,6 +46,9 @@ if ([IO.File]::Exists($run.Launch)) {
                     State = $entry.type.Substring('node_'.Length)
                     UpdatedAt = $entry.ts
                 }
+                if ($entry.type -eq 'node_failed') {
+                    $steps[$entry.step].Reason = ConvertTo-ReviewFailureReason $entry
+                }
             }
         }
         $status.Steps = @($steps.Values)

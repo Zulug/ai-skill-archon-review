@@ -72,6 +72,9 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 * Reviewers, cross-checkers, and triage avoid background or long-running commands. If a check would take longer, they say in the evidence what still needs to be measured.
 * [ID] sets `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` for every Claude step to disable background tasks, including auto-backgrounding of timed-out Bash commands in print mode.
 * [ID] accepts one or more successful Claude result events with the same valid session ID. The last event supplies structured output and cumulative cost. Token counters are summed across results and remain unreported if any required counter is missing. An error, non-success subtype, or invalid or mismatched session ID fails the step.
+* records a reason on every `node_failed` event. The classes are `setup` for preflight errors and rejected CLI configuration, `usage_limit` for exhausted provider usage, `provider_error` for other provider failures, `invalid_output` for unusable turn output, and `interrupted` for a stopped launcher or interrupted evidence.
+* [ID] checks that each required prompt entry is nonblank before formatting. It records preparation failures as setup errors for the affected step.
+* [ID] checks provider failure events and stderr even when the CLI exits nonzero. Stderr usage warnings leave completed turns subject to output validation. Codex checks all error and failure messages for usage limits and reset times. For other provider errors it prefers the terminal failure message, then the last error if the turn did not complete. Codex configuration-load errors before a model turn are setup errors. A local clock reset time uses the next occurrence after the failure. Claude uses the window and Unix reset time from the same rejected `rate_limit_event`. Claude error results can also name an exhausted usage limit. Generic Claude API rate errors are provider errors, and exhausted structured-output retries are invalid output. agy reports quota and usage limits in its result error text.
 * [ID] records `workflow_complete`. A triage failure still yields `findings_ready` when all reviews and cross-checks are present.
 
 ### [4] [ID] Watch-ReviewRun.ps1 - pwsh script (waiter)
@@ -79,6 +82,7 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 * [ID] input: run ID, evidence root, optional timeout
 * [ID] when the launcher releases its lease, verifies the outcome and saves `terminal.json`
 * [ID] prints one JSON line: `findings_ready`, `failed`, or `implementer_blocked`
+* failed terminal events add `Reason`, `Recoverable`, and `NextAction`. `Reason` has the failure class and step, plus provider, model, limit window, ISO 8601 reset time, and message when available. Setup requires `fresh`. A usage limit gives `resume` and directs the user to start the round again when usage returns. Other failures give `retry`. The first failure in the strictest recovery category supplies the reason. The order is `fresh`, `resume`, `retry`.
 
 ### [5] Get-ReviewRunReport.ps1 - pwsh script (report)
 
@@ -89,6 +93,7 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 * lists a check in `EvidenceChecks` if finding its evidence can bring the median to P0–P2 for at least one combination of results from the other checks. This includes checks that can substitute for each other. All votes retain their recorded priorities.
 * copies votes and assessments from the source records, including earlier transcripts in the continuation history. Continue qualifies the source IDs on earlier issues and their evidence checks with the original run ID.
 * lists missing or invalid triage output under `Problems` and returns the current source findings individually in the same report shape
+* lists every recorded failed step in `Problems` with its step name, class, and message. A failed run includes each completed step's output, session ID, and usage in `Steps`.
 * checks that triage includes the current findings and earlier open sources. A `new` issue uses only current sources. A `still_open` issue needs a previous open source. A `resolved` issue needs a previous open source and cannot include a current source. Triage uses a previously resolved source for a `regressed` issue. The report checks for an earlier source outside the previous open issues.
 * keeps a re-reported open issue `still_open` with its votes. If triage verifies that the fix covers the current finding, it records the reason and evidence in `SuspectedFalsePositive`.
 * keeps a completed triage turn's usage and session for continuation even if its output fails these checks
@@ -97,7 +102,7 @@ Implements or reviews a change in a Git or Plastic SCM workspace. An implementer
 
 ### [6] [D] Get-ReviewRunStatus.ps1 - pwsh script
 
-* [D] step progress of a running run
+* [D] step progress and the reason for each failed step
 
 ## Records
 

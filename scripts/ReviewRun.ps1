@@ -194,13 +194,71 @@ function Sync-ReviewRunTranscript($Run) {
     $partial
 }
 
-function Write-ReviewRunFailure($Run, $Launch, [string]$Message) {
+function ConvertTo-ReviewFailureReason($Failure) {
+    $reason = [ordered]@{
+        Class = if ($Failure.reason) { $Failure.reason } else { 'interrupted' }
+        Step = $Failure.step
+    }
+    if ($Failure.provider) { $reason.Provider = $Failure.provider }
+    if ($Failure.model) { $reason.Model = $Failure.model }
+    if ($Failure.limit_window) { $reason.LimitWindow = $Failure.limit_window }
+    if ($Failure.resets_at) { $reason.ResetsAt = $Failure.resets_at }
+    if ($Failure.message) { $reason.Message = $Failure.message }
+    $reason
+}
+
+function Get-ReviewFailureOutcome($Failure) {
+    $reason = ConvertTo-ReviewFailureReason $Failure
+    $recoverable = 'retry'
+    $nextAction = "Check the transcript for $($reason.Step) and retry the round."
+    switch ($reason.Class) {
+        'setup' {
+            $recoverable = 'fresh'
+            $nextAction = "Fix the setup error for $($reason.Step) and start a new round."
+        }
+        'usage_limit' {
+            $recoverable = 'resume'
+            $provider = switch ($reason.Provider) { 'codex' { 'Codex' } 'claude' { 'Claude' } default { $reason.Provider } }
+            $nextAction = "Start the round again when the $provider usage limit for $($reason.Model) resets."
+            if ($reason.ResetsAt) {
+                $local = ([datetimeoffset]$reason.ResetsAt).ToLocalTime().ToString('yyyy-MM-dd HH:mm')
+                $nextAction = "Start the round again after $local (local time) because the $provider usage limit for $($reason.Model) stopped $($reason.Step)."
+            } elseif ($reason.Message -match '\btry again at\s+[^\r\n]+') {
+                $guidance = $Matches[0].Trim().TrimEnd('.', '!', '?')
+                $nextAction = "Start the round again when the $provider usage limit for $($reason.Model) resets (the provider says `"$guidance`")."
+            } elseif ($reason.Message -and $reason.Message -ne 'The provider rejected the request because the usage limit was reached.') {
+                $detail = ($reason.Message -replace '\s+', ' ').TrimEnd('.', '!', '?')
+                $nextAction = "Start the round again when usage is available ($detail)."
+            }
+        }
+    }
+    @{ Reason = $reason; Recoverable = $recoverable; NextAction = $nextAction }
+}
+
+function Select-ReviewStepFailure($Failures) {
+    foreach ($class in 'setup', 'usage_limit') {
+        foreach ($failure in $Failures) {
+            if ($failure.reason -eq $class) { return $failure }
+        }
+    }
+    $Failures | Select-Object -First 1
+}
+
+function Write-ReviewRunFailure($Run, $Launch, [string]$Message, $Failure) {
     if (![IO.File]::Exists($Run.Transcript)) {
         Write-ReviewRunStart $Run $Launch
     } elseif (Sync-ReviewRunTranscript $Run) {
         $Message += ' The final transcript line was incomplete.'
     }
-    Write-ReviewRunRecord $Run 'workflow_failed' @{ message = $Message } -Durable
+    if (!$Failure) {
+        $Failure = @{
+            reason = if ($Run.ProviderStarted) { 'interrupted' } else { 'setup' }
+            step = 'launcher'; message = $Message
+        }
+    }
+    $fields = Get-ReviewFailureOutcome $Failure
+    $fields.message = $Message
+    Write-ReviewRunRecord $Run 'workflow_failed' $fields -Durable
 }
 
 function Get-ReviewTerminalEvent($Run) {
@@ -223,8 +281,15 @@ function Get-ReviewTerminalEvent($Run) {
         $last = if ($lastLine) { $lastLine | ConvertFrom-Json }
         $type = 'failed'
         $message = $null
+        $outcome = $null
+        $failureStep = 'launcher'
         switch ($last.type) {
-            'workflow_failed' { $message = $last.message }
+            'workflow_failed' {
+                $message = $last.message
+                if ($last.Reason) {
+                    $outcome = @{ Reason = $last.Reason; Recoverable = $last.Recoverable; NextAction = $last.NextAction }
+                }
+            }
             'workflow_complete' {
                 try {
                     $report = & (Join-Path $PSScriptRoot 'Get-ReviewRunReport.ps1') -Transcript $Run.Transcript `
@@ -237,6 +302,7 @@ function Get-ReviewTerminalEvent($Run) {
                         !$report.MissingReviewOutputs.Count) {
                         $type = 'findings_ready'
                     } elseif ($report.MissingReviewOutputs.Count) {
+                        $failureStep = $report.MissingReviewOutputs[0]
                         $message = "Incomplete review. Missing outputs: $($report.MissingReviewOutputs -join ', ')."
                     } else {
                         $message = 'The terminal record and the run report disagree. Inspect the transcript.'
@@ -248,7 +314,27 @@ function Get-ReviewTerminalEvent($Run) {
             default {
                 $message = 'The launcher stopped before recording an outcome. Inspect the transcript and the last step logs.'
                 if ($partial) { $message += ' The final transcript line was incomplete.' }
-                Write-ReviewRunRecord $Run 'workflow_failed' @{ message = $message } -Durable
+                $active = [ordered]@{}
+                $failed = [Collections.Generic.List[object]]::new()
+                foreach ($line in Get-Content -LiteralPath $Run.Transcript -Encoding UTF8) {
+                    $entry = $line | ConvertFrom-Json
+                    if ($entry.type -eq 'node_start') { $active[$entry.step] = $entry }
+                    elseif ($entry.type -in 'node_complete', 'node_failed') { $active.Remove($entry.step) }
+                    if ($entry.type -eq 'node_failed' -and $entry.step -ne 'triage') { $failed.Add($entry) }
+                }
+                foreach ($entry in $active.Values) {
+                    $binding = $entry.execution.binding
+                    $failure = @{
+                        reason = 'interrupted'; step = $entry.step; message = $message
+                        provider = $binding.provider; model = $binding.model.requested
+                    }
+                    Write-ReviewRunRecord $Run 'node_failed' $failure
+                    $failed.Add($failure)
+                }
+                $failure = Select-ReviewStepFailure $failed
+                if (!$failure) { $failure = @{ reason = 'interrupted'; step = $failureStep; message = $message } }
+                $outcome = Get-ReviewFailureOutcome $failure
+                Write-ReviewRunFailure $Run $launch $message $failure
             }
         }
         $event = [ordered]@{
@@ -258,6 +344,12 @@ function Get-ReviewTerminalEvent($Run) {
             Transcript = $Run.Transcript
         }
         if ($message) { $event.Message = $message }
+        if ($type -eq 'failed') {
+            if (!$outcome) {
+                $outcome = Get-ReviewFailureOutcome @{ reason = 'interrupted'; step = $failureStep; message = $message }
+            }
+            foreach ($key in $outcome.Keys) { $event[$key] = $outcome[$key] }
+        }
         Write-ReviewAtomicJson $Run.Terminal $event
         [IO.File]::ReadAllText($Run.Terminal).TrimEnd()
     } finally {

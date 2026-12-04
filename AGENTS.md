@@ -39,6 +39,8 @@ IMP-3 updates implement-ticket to use the precomputed shape, read `Status`, `Sou
 
 Changes to the report contract or fix rule need a matching change in implement-ticket. Agents in a pipeline run edit only this workspace. If your change affects the report contract or fix rule, name the matching implement-ticket change in your summary or questions. The user makes it in a separate run in the implement-ticket repository.
 
+Failed terminal events include `Reason`, `Recoverable`, and `NextAction`. `Reason` has `Class` and `Step`, plus `Provider`, `Model`, `LimitWindow`, `ResetsAt`, and `Message` when available. `Recoverable` is `fresh`, `resume`, or `retry`. The implement-ticket round helper passes all three fields from the terminal event into its compact result. `Problems` lists each failed step by name, class, and message, including a failed triage step in a completed run. On failed runs, `Steps` keeps each completed step's output, session ID, and usage.
+
 ## Prompt cache
 
 Preserve prompt-cache reuse when changing the pipeline. The initial implementer and the first independent reviews start fresh. A zero cache read on the first model request is expected only for these fresh sessions. Fresh sessions can also hit an existing cache.

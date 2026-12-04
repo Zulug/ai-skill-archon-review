@@ -23,6 +23,12 @@ function Assert-Event($Run, $Lines, [string]$Type) {
     Assert-True ($event.RunId -ceq $Run.RunId -and $event.EventId -ceq "$($Run.RunId)/terminal" -and
         $event.Type -ceq $Type -and $event.Transcript -ceq $Run.Transcript) "Unexpected event: $Lines"
     Assert-True ((Get-Content -LiteralPath $Run.Terminal -Raw).TrimEnd() -ceq $Lines) 'The event must be persisted before delivery.'
+    if ($Type -eq 'failed') {
+        Assert-True ($event.Reason.Class -and $event.Reason.Step -and $event.Recoverable -and $event.NextAction) 'The event is missing its failure outcome.'
+    } else {
+        Assert-True (!$event.PSObject.Properties['Reason'] -and !$event.PSObject.Properties['Recoverable'] -and
+            !$event.PSObject.Properties['NextAction']) 'A successful event contains failure fields.'
+    }
     & $getReport -Transcript $event.Transcript -Workspace $workspace | ConvertFrom-Json
 }
 
@@ -40,7 +46,20 @@ function Test-ReviewerPipeline {
         $mockProviderCalls = {
             function Resolve-ReviewExecutable([string]$Provider) { "fixture-$Provider" }
 
+            function Import-PowerShellDataFile([string]$LiteralPath) {
+                $data = Microsoft.PowerShell.Utility\Import-PowerShellDataFile -LiteralPath $LiteralPath
+                if ($fixtureScenario -eq 'review_setup') { $data.Review = '{99}' }
+                if ($fixtureScenario -eq 'cross_check_setup') { $data.CrossCheck = '{99}' }
+                if ($fixtureScenario -eq 'implement_rules_missing') { $data.Remove('ImplementRules') }
+                if ($fixtureScenario -eq 'review_missing') { $data.Remove('Review') }
+                if ($fixtureScenario -eq 'review_continuation_blank') { $data.ReviewContinuation = " `n " }
+                if ($fixtureScenario -eq 'cross_check_missing') { $data.Remove('CrossCheck') }
+                if ($fixtureScenario -eq 'triage_missing') { $data.Remove('Triage') }
+                $data
+            }
+
             function Invoke-ReviewSteps([hashtable[]]$Specs, [switch]$Optional) {
+                $Run.ProviderStarted = $true
                 $results = @{}
                 $phase = $Specs[0].Id -creplace '_[a-z]$', ''
                 if ($phase -cin 'review', 'cross_check') {
@@ -149,15 +168,27 @@ function Test-ReviewerPipeline {
         $models.aliases['@triage'] = @{ provider = 'codex'; model = 'fixture-triage'; effort = 'medium' }
         $fixtureLetters = @('a', 'b', 'c')
         $fixtureSessions = @{}
-        foreach ($fixtureScenario in 'plain', 'fallback', 'missing', 'invalid', 'continue', 'two', 'gap', 'one', 'uppercase', 'suffix') {
-            $mode = if ($fixtureScenario -eq 'plain') { 'implement' }
-                elseif ($fixtureScenario -eq 'continue') { 'continue' }
+        $promptFailures = @{
+            review_setup = @{ Step = 'review_a'; Model = 'fixture-a'; Completed = 0 }
+            cross_check_setup = @{ Step = 'cross_check_a'; Model = 'fixture-a'; Completed = 3 }
+            implement_rules_missing = @{ Step = 'implement'; Model = 'fixture-implementer'; Completed = 0; Entry = 'ImplementRules' }
+            review_missing = @{ Step = 'review_a'; Model = 'fixture-a'; Completed = 1; Entry = 'Review' }
+            review_continuation_blank = @{ Step = 'review_a'; Model = 'fixture-a'; Completed = 1; Entry = 'ReviewContinuation' }
+            cross_check_missing = @{ Step = 'cross_check_a'; Model = 'fixture-a'; Completed = 3; Entry = 'CrossCheck' }
+        }
+        foreach ($fixtureScenario in 'plain', 'fallback', 'missing', 'invalid', 'triage_missing',
+            'review_setup', 'cross_check_setup', 'implement_rules_missing', 'review_missing', 'review_continuation_blank', 'cross_check_missing',
+            'continue', 'two', 'gap', 'one', 'uppercase', 'suffix') {
+            $mode = if ($fixtureScenario -in 'plain', 'implement_rules_missing') { 'implement' }
+                elseif ($fixtureScenario -in 'continue', 'review_missing', 'review_continuation_blank') { 'continue' }
                 else { 'review' }
             $options = @{}
             switch ($fixtureScenario) {
                 'continue' {
                     $models.aliases.Remove('@reviewer-c')
                     $models.aliases['@reviewer-a'].model = 'changed-after-source-run'
+                }
+                { $mode -eq 'continue' } {
                     $options = Get-ReviewContinuation $originalRun.Transcript $workspace
                     $options.ContinueFrom = $originalRun.Transcript
                     $options.Corrections = 'Fixture corrections'
@@ -179,6 +210,7 @@ function Test-ReviewerPipeline {
             Set-Content -LiteralPath $modelPath -Value (ConvertTo-Json $models -Depth 6)
             $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
             $fixtureLaunch = @{ Workspace = $workspace; Feature = 'Fixture'; Mode = $mode; ContinueFrom = $options.ContinueFrom }
+            $promptFailure = $promptFailures[$fixtureScenario]
             $lease = Start-ReviewRun $run $fixtureLaunch
             try {
                 $failure = $null
@@ -196,9 +228,25 @@ function Test-ReviewerPipeline {
                     Assert-True ($failure.Exception.Message -clike "$expectedError*") "Incorrect discovery failure for $fixtureScenario."
                     continue
                 }
-                if ($failure) { throw $failure }
+                if ($promptFailure) {
+                    Assert-True ($null -ne $failure) "The prompt did not fail for $fixtureScenario."
+                    Write-ReviewRunFailure $run $fixtureLaunch $failure.Exception.Message $failure.Exception.Data['ReviewFailure']
+                } elseif ($failure) { throw $failure }
             } finally {
                 $lease.Dispose()
+            }
+            if ($promptFailure) {
+                $line = & $watch -RunId $run.RunId -EvidenceRoot $evidence -TimeoutSeconds 1
+                $report = Assert-Event $run $line 'failed'
+                $terminal = $line | ConvertFrom-Json
+                Assert-True ($terminal.Reason.Class -eq 'setup' -and $terminal.Reason.Step -eq $promptFailure.Step -and
+                    $terminal.Reason.Provider -eq 'codex' -and $terminal.Reason.Model -eq $promptFailure.Model -and
+                    $terminal.Recoverable -eq 'fresh' -and $report.Steps.Count -eq $promptFailure.Completed -and
+                    $report.Problems -clike "$($promptFailure.Step): setup: *") "The prompt setup failure lost its step or evidence for $fixtureScenario."
+                if ($promptFailure.Entry) {
+                    Assert-True ($terminal.Reason.Message.Contains("'$($promptFailure.Entry)'")) 'The setup message omitted the missing prompt entry.'
+                }
+                continue
             }
             $report = & $getReport -Transcript $run.Transcript -Workspace $workspace -IncludeContinuation | ConvertFrom-Json
             Assert-True (($report.ReviewerLetters -join ',') -ceq ($fixtureLetters -join ',') -and
@@ -216,6 +264,11 @@ function Test-ReviewerPipeline {
                 'fallback' {
                     Assert-True (!$report.TriageAvailable -and ($report.Findings.Priority -join ',') -ceq 'P3,P3,P2' -and
                         ($report.Findings.SourceIds -join ',') -ceq 'a/F1,b/F1,c/F1') 'Fallback lost findings or their medians.'
+                }
+                'triage_missing' {
+                    $line = & $watch -RunId $run.RunId -EvidenceRoot $evidence -TimeoutSeconds 1
+                    $triageReport = Assert-Event $run $line 'findings_ready'
+                    Assert-True ($triageReport.Problems -contains "triage: setup: FeatureReviewPrompts.psd1 requires a nonblank 'Triage' entry.") 'A missing triage prompt should report a setup problem.'
                 }
                 'missing' {
                     Assert-True (($report.MissingReviewOutputs -join ',') -ceq 'cross_check_c' -and
@@ -533,7 +586,7 @@ try {
                 }
                 if ($stage -eq 'missing') {
                     Write-ReviewRunRecord $run 'node_start' @{ step = 'triage' }
-                    Write-ReviewRunRecord $run 'node_failed' @{ step = 'triage'; message = 'Fixture triage failure.' }
+                    Write-ReviewRunRecord $run 'node_failed' @{ step = 'triage'; reason = 'invalid_output'; message = 'Fixture triage failure.' }
                 } else {
                     $oldIssue = $merged.Clone()
                     $oldIssue.Key = 'old'
@@ -642,7 +695,8 @@ try {
             $eventLine = & $watch -RunId $run.RunId -EvidenceRoot $evidence -TimeoutSeconds 1
             $report = Assert-Event $run $eventLine 'findings_ready'
             $status = & $getStatus -RunId $run.RunId -EvidenceRoot $evidence | ConvertFrom-Json
-            Assert-True ($report.Problems -match 'Missing triage output.*Fixture triage failure' -and
+            Assert-True ($report.Problems -match 'Missing triage output' -and $report.Problems -contains
+                'triage: invalid_output: Fixture triage failure.' -and
                 ($status.Steps | Where-Object Step -ceq 'triage').State -ceq 'failed' -and
                 !$report.MissingReviewOutputs.Count -and $report.Findings.Count -eq 2 -and !$report.Resolved.Count -and
                 $report.Findings[0].SourceIds[0] -ceq 'a/A1' -and $report.Findings[0].Status -ceq 'new' -and
@@ -827,15 +881,128 @@ try {
             (!$priorTriage -or $continuation.PreviousOpen[1].SourceIds[0] -ceq $previousIds[0])) "Continuation lost the session or earlier open issues for $scenario."
     }
 
-    foreach ($scenario in 'failed', 'early', 'incomplete', 'blocked', 'interrupted_before_start') {
+    # Codex captured output, run fc8f4b3d, and agy captured output, run a3ced01f.
+    $codexLimitOutput = @'
+{"type":"error","message":"You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 8:29 PM."}
+{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 8:29 PM."}}
+'@
+    $agySetupOutput = @'
+{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection (--model \"gemini-4-hydrogen-low\" --effort \"high\"): --model gemini-4-hydrogen-low conflicts with --effort=high","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"finished_reason":"error"}}
+'@
+    $berlin = [TimeZoneInfo]::FindSystemTimeZoneById('Europe/Berlin')
+    $codexLimit = Get-ReviewProviderFailure -Provider codex -Model gpt-6.2-sol -Response $codexLimitOutput -ExitCode 1 `
+        -FailedAt '2026-12-04T19:21:18Z' -TimeZone $berlin
+    Assert-True ($codexLimit.reason -eq 'usage_limit' -and $codexLimit.resets_at -eq '2026-12-04T20:29:00.0000000+01:00' -and
+        $codexLimit.message -match 'try again at 8:29 PM') 'Codex usage limit evidence was lost.'
+    $earlierLimit = '{"type":"error","message":"You hit your usage limit. Try again at 8:29 PM."}'
+    $laterError = '{"type":"error","message":"Connection closed."}'
+    foreach ($terminalMessage in 'The turn failed.', 'You hit your usage limit.') {
+        $failedTurn = '{"type":"turn.failed","error":{"message":"' + $terminalMessage + '"}}'
+        $codexEarlierLimit = Get-ReviewProviderFailure -Provider codex -Model gpt-6.2-sol -ExitCode 1 `
+            -Response "$earlierLimit`n$laterError`n$failedTurn" -FailedAt '2026-12-04T19:21:18Z' -TimeZone $berlin
+        Assert-True ($codexEarlierLimit.reason -eq 'usage_limit' -and $codexEarlierLimit.resets_at -eq $codexLimit.resets_at -and
+            $codexEarlierLimit.message -match 'try again at 8:29 PM') 'Codex lost usage evidence from before turn.failed.'
+    }
+    $resetOnly = '{"type":"error","message":"Try again at 8:29 PM."}'
+    $limitOnly = '{"type":"turn.failed","error":{"message":"You hit your usage limit."}}'
+    $codexSplitLimit = Get-ReviewProviderFailure -Provider codex -Model gpt-6.2-sol -ExitCode 1 `
+        -Response "$resetOnly`n$limitOnly" -FailedAt '2026-12-04T19:21:18Z' -TimeZone $berlin
+    Assert-True ($codexSplitLimit.reason -eq 'usage_limit' -and $codexSplitLimit.resets_at -eq $codexLimit.resets_at) 'Codex lost a reset from a separate error event.'
+    $nextDay = Get-CodexUsageReset $codexLimit.message '2026-12-04T20:00:00Z' $berlin
+    Assert-True ($nextDay -eq '2026-12-05T20:29:00.0000000+01:00') 'Codex reset time should roll forward to the next day.'
+    $unknownReset = Get-ReviewProviderFailure -Provider codex -Model gpt-6.2-sol -ExitCode 1 `
+        -Response '{"type":"error","message":"You hit your usage limit. Try again at a later time."}'
+    $unknownReset.step = 'review_a'
+    $unknownOutcome = Get-ReviewFailureOutcome $unknownReset
+    Assert-True (!$unknownOutcome.Reason.Contains('ResetsAt') -and $unknownOutcome.NextAction -match 'try again at a later time') 'An unparseable reset lost its provider wording.'
+
+    $claudeWarning = @'
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1796340000,"rateLimitType":"five_hour","utilization":0.92,"overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"surpassedThreshold":0.9,"unifiedWindows":{"five_hour":{"utilization":0.92,"resetsAt":1796340000,"status":"allowed_warning"},"seven_day":{"utilization":0.17,"resetsAt":1796655600,"status":"allowed"}}},"session_id":"<guid>"}
+'@
+    $warning = Get-ReviewProviderFailure -Provider claude -Model fixture-claude -Response $claudeWarning -ExitCode 1
+    Assert-True ($warning.reason -eq 'provider_error') 'An overage rejection alone should stay a warning.'
+    $claudeRejection = $claudeWarning -replace '^(.+?"status":)"allowed_warning"', '$1"rejected"'
+    $claudeLimit = Get-ReviewProviderFailure -Provider claude -Model fixture-claude -Response $claudeRejection
+    $claudeReset = [datetimeoffset]::FromUnixTimeSeconds(1796340000)
+    Assert-True ($claudeLimit.reason -eq 'usage_limit' -and $claudeLimit.limit_window -eq 'five_hour' -and
+        $claudeLimit.resets_at -eq $claudeReset.ToString('o')) 'Claude reset time or limit window was lost.'
+    $weeklyRejection = '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"seven_day"}}'
+    $claudeLatest = Get-ReviewProviderFailure -Provider claude -Model fixture-claude -Response "$claudeRejection`n$weeklyRejection"
+    Assert-True ($claudeLatest.reason -eq 'usage_limit' -and $claudeLatest.limit_window -eq 'seven_day' -and
+        !$claudeLatest.ContainsKey('resets_at')) 'The weekly limit retained the earlier five-hour reset time.'
+    $claudeText = Get-ReviewProviderFailure -Provider claude -Model fixture-claude `
+        -Response '{"type":"result","is_error":true,"subtype":"error_during_execution","errors":["You have hit your limit"]}'
+    Assert-True ($claudeText.reason -eq 'usage_limit') 'The Claude error result did not classify as a usage limit.'
+    $claude429 = Get-ReviewProviderFailure -Provider claude -Model fixture-claude -ExitCode 1 `
+        -Response '{"type":"result","is_error":true,"subtype":"error_during_execution","errors":["429: This request would exceed the rate limit for your organization."]}'
+    Assert-True ($claude429.reason -eq 'provider_error' -and $claude429.message -match '^429:') 'A Claude API 429 should be retryable.'
+    $claudeInvalid = Get-ReviewProviderFailure -Provider claude -Model fixture-claude -ExitCode 1 `
+        -Response '{"type":"result","is_error":true,"subtype":"error_max_structured_output_retries","errors":["Structured output failed schema validation."]}'
+    Assert-True ($claudeInvalid.reason -eq 'invalid_output' -and
+        $claudeInvalid.message -eq 'Structured output failed schema validation.') 'Claude structured-output retries lost the schema failure.'
+    $claudeCompleted = Get-ReviewProviderFailure -Provider claude -Model fixture-claude -Response $lastLine `
+        -Stderr 'Warning: usage limit approaching.' -FallbackMessage 'Fixture output failed schema validation.'
+    Assert-True ($claudeCompleted.reason -eq 'invalid_output') 'A Claude stderr warning masked invalid output.'
+    $claudeCompletedWithRejection = Get-ReviewProviderFailure -Provider claude -Model fixture-claude `
+        -Response "$lastLine`n$claudeRejection" -FallbackMessage 'Fixture output failed schema validation.'
+    Assert-True ($claudeCompletedWithRejection.reason -eq 'usage_limit') 'A completed result hid a structured Claude rejection.'
+
+    $agyLimit = Get-ReviewProviderFailure -Provider agy -Model fixture-agy -ExitCode 1 `
+        -Response '{"event":"result","result":{"status":"ERROR","message":"RESOURCE_EXHAUSTED: quota exceeded."}}'
+    Assert-True ($agyLimit.reason -eq 'usage_limit' -and !$agyLimit.resets_at -and
+        $agyLimit.message -match 'quota exceeded') 'agy quota text did not classify as a usage limit.'
+    $agySetup = Get-ReviewProviderFailure -Provider agy -Model gemini-4-hydrogen-low -Response $agySetupOutput -ExitCode 1
+    Assert-True ($agySetup.reason -eq 'setup' -and $agySetup.message -match 'conflicts with --effort=high') 'agy rejected configuration did not classify as setup.'
+    foreach ($diagnostic in 'unknown variant "hig" in model_reasoning_effort', 'Error loading config.toml: expected a string') {
+        $codexSetup = Get-ReviewProviderFailure -Provider codex -Model fixture-codex -ExitCode 1 -Stderr $diagnostic
+        Assert-True ($codexSetup.reason -eq 'setup' -and $codexSetup.message -eq $diagnostic) 'A Codex config-load error should be a setup failure.'
+    }
+    $reconnect = '{"type":"error","message":"Reconnecting... 1/5"}'
+    $failedTurn = '{"type":"turn.failed","error":{"message":"Fixture provider failure."}}'
+    $providerError = Get-ReviewProviderFailure -Provider codex -Model fixture-codex -ExitCode 1 -Response "$reconnect`n$failedTurn"
+    $lastError = '{"type":"error","message":"Final provider error."}'
+    $codexNoTurn = Get-ReviewProviderFailure -Provider codex -Model fixture-codex -ExitCode 1 -Response "$reconnect`n$lastError"
+    Assert-True ($codexNoTurn.reason -eq 'provider_error' -and $codexNoTurn.message -eq 'Final provider error.') 'Codex should report the last error when no turn ended.'
+    $completedTurn = '{"type":"turn.completed","usage":{}}'
+    $invalidOutput = Get-ReviewProviderFailure -Provider codex -Model fixture-codex `
+        -Response "$reconnect`n$completedTurn" -Stderr 'Warning: usage limit approaching.' `
+        -FallbackMessage 'Fixture output failed schema validation.'
+    $invalidJson = Get-ReviewProviderFailure -Provider codex -Model fixture-codex `
+        -Response '{"type":' -FallbackMessage 'Fixture JSON parse failure.'
+    $stderrError = Get-ReviewProviderFailure -Provider codex -Model fixture-codex -ExitCode 1 -Stderr 'Fixture CLI crash.'
+    Assert-True ($providerError.reason -eq 'provider_error' -and $providerError.message -eq 'Fixture provider failure.' -and
+        $stderrError.reason -eq 'provider_error' -and $stderrError.message -eq 'Fixture CLI crash.' -and
+        $invalidOutput.reason -eq 'invalid_output' -and $invalidJson.reason -eq 'invalid_output') 'Provider failure or invalid output was misclassified.'
+
+    foreach ($scenario in 'usage', 'mixed', 'failed', 'early', 'incomplete', 'blocked', 'interrupted_before_start') {
         $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
         $lease = Start-ReviewRun $run $launch
         try {
             if ($scenario -notin 'early', 'interrupted_before_start') { Write-ReviewRunStart $run $launch }
             switch ($scenario) {
+                { $_ -in 'usage', 'mixed' } {
+                    $completedSession = [guid]::NewGuid().ToString()
+                    Write-ReviewRunRecord $run 'node_complete' @{
+                        step = 'review_b'; session_id = $completedSession; output = @{ findings = @(); assessments = @() }
+                        execution = @{ binding = @{ provider = 'codex'; model = @{ requested = 'fixture-codex' } } }
+                        tokens = @{ input = 10; cacheRead = 0; output = 7 }
+                    }
+                    $codexLimit.step = 'review_a'
+                    $claudeLimit.step = 'review_c'
+                    $invalidOutput.step = 'review_d'
+                    $failures = @($invalidOutput, $claudeLimit, $codexLimit)
+                    if ($scenario -eq 'mixed') {
+                        $agySetup.step = 'review_e'
+                        $failures += $agySetup
+                    }
+                    foreach ($failure in $failures) { Write-ReviewRunRecord $run 'node_failed' $failure }
+                    $selected = Select-ReviewStepFailure $failures
+                    Write-ReviewRunFailure $run $launch $selected.message $selected
+                }
                 'failed' {
-                    Write-ReviewRunRecord $run 'node_failed' @{ step = 'review_a'; message = 'Fixture provider failure.' }
-                    Write-ReviewRunFailure $run $launch 'Failed steps: review_a.'
+                    $providerError.step = 'review_a'
+                    Write-ReviewRunRecord $run 'node_failed' $providerError
+                    Write-ReviewRunFailure $run $launch $providerError.message $providerError
                 }
                 'early' { Write-ReviewRunFailure $run $launch 'Fixture setup failure.' }
                 'incomplete' { Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable }
@@ -852,9 +1019,30 @@ try {
         }
         $eventLine = & $watch -RunId $run.RunId -EvidenceRoot $evidence -TimeoutSeconds 1
         $report = Assert-Event $run $eventLine $(if ($scenario -eq 'blocked') { 'implementer_blocked' } else { 'failed' })
+        $terminal = $eventLine | ConvertFrom-Json
         switch ($scenario) {
-            'failed' { Assert-True (!$report.Completed -and $report.Problems -match 'Fixture provider failure') 'The failed step evidence is missing.' }
-            'early' { Assert-True (!$report.Completed -and $report.Problems -match 'Fixture setup failure') 'The early failure evidence is missing.' }
+            { $_ -in 'usage', 'mixed' } {
+                Assert-True (!$report.Completed -and $report.Problems.Count -eq $failures.Count -and
+                    $report.Steps[0].SessionId -eq $completedSession -and $null -ne $report.Steps[0].Output.findings -and
+                    $report.Steps[0].Tokens.Output -eq 7) 'The failed run lost completed step evidence or failure details.'
+                if ($scenario -eq 'usage') {
+                    $localReset = $claudeReset.ToLocalTime().ToString('yyyy-MM-dd HH:mm')
+                    Assert-True ($terminal.Reason.Class -eq 'usage_limit' -and $terminal.Reason.Step -eq 'review_c' -and
+                        $terminal.Reason.Provider -eq 'claude' -and $terminal.Reason.Model -eq 'fixture-claude' -and
+                        $terminal.Reason.LimitWindow -eq 'five_hour' -and [datetimeoffset]$terminal.Reason.ResetsAt -eq $claudeReset -and
+                        $terminal.Recoverable -eq 'resume' -and $terminal.NextAction.Contains($localReset)) 'The terminal event lost the first usage limit or reset.'
+                } else {
+                    Assert-True ($terminal.Recoverable -eq 'fresh' -and $terminal.Reason.Class -eq 'setup' -and
+                        $terminal.Reason.Step -eq 'review_e') 'Setup should take precedence over a usage limit.'
+                }
+                $status = & $getStatus -RunId $run.RunId -EvidenceRoot $evidence | ConvertFrom-Json
+                $failedStep = $status.Steps | Where-Object Step -eq 'review_d'
+                Assert-True ($failedStep.Reason.Class -eq 'invalid_output' -and $failedStep.Reason.Message -eq $invalidOutput.message) 'Status lost the failed step reason.'
+            }
+            'failed' { Assert-True (!$report.Completed -and $report.Problems -contains 'review_a: provider_error: Fixture provider failure.' -and
+                    $terminal.Recoverable -eq 'retry') 'The failed step evidence is missing.' }
+            'early' { Assert-True (!$report.Completed -and $report.Problems -match 'Fixture setup failure' -and
+                    $terminal.Reason.Class -eq 'setup' -and $terminal.Recoverable -eq 'fresh') 'The early failure evidence is missing.' }
             'incomplete' { Assert-True ($report.Completed -and $report.MissingReviewOutputs.Count -eq 4 -and
                     ($eventLine | ConvertFrom-Json).Message -match 'cross_check_a') 'The incomplete run lost its missing output details.' }
             'blocked' { Assert-True ($report.Completed -and $report.Implementer.Questions[0] -ceq 'Which option?' -and
@@ -896,7 +1084,10 @@ try {
     }
     $eventLine = & $watch -RunId $run.RunId -EvidenceRoot $evidence -TimeoutSeconds 5
     $report = Assert-Event $run $eventLine 'failed'
-    Assert-True (!$report.Completed -and $report.Problems -match 'final transcript line was incomplete') 'Interrupted writes were not recovered.'
+    $terminal = $eventLine | ConvertFrom-Json
+    Assert-True (!$report.Completed -and $report.Problems -match 'final transcript line was incomplete' -and
+        $terminal.Reason.Class -eq 'interrupted' -and $terminal.Reason.Step -eq 'review_a' -and
+        $terminal.Recoverable -eq 'retry') 'Interrupted writes were not recovered.'
 
     $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
     $lease = Start-ReviewRun $run $launch

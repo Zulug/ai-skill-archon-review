@@ -166,6 +166,152 @@ function Get-ReviewProviderArguments {
     throw "Unsupported provider. Provider=$Provider"
 }
 
+function Get-CodexUsageReset([string]$Message, [datetimeoffset]$FailedAt, [TimeZoneInfo]$TimeZone) {
+    if ($Message -notmatch 'try again at\s+(\d{1,2}:\d{2}\s+[AP]M)\b') { return }
+    $clock = [DateTime]::MinValue
+    if (![DateTime]::TryParseExact($Matches[1], 'h:mm tt', [cultureinfo]::InvariantCulture,
+            [Globalization.DateTimeStyles]::AllowWhiteSpaces, [ref]$clock)) { return }
+
+    $local = [TimeZoneInfo]::ConvertTime($FailedAt, $TimeZone)
+    for ($day = 0; $day -le 2; $day++) {
+        $candidate = $local.Date.AddDays($day).Add($clock.TimeOfDay)
+        if ($TimeZone.IsInvalidTime($candidate)) { continue }
+        $offsets = if ($TimeZone.IsAmbiguousTime($candidate)) { $TimeZone.GetAmbiguousTimeOffsets($candidate) }
+            else { $TimeZone.GetUtcOffset($candidate) }
+        $reset = $offsets | ForEach-Object { [datetimeoffset]::new($candidate, $_) } |
+            Where-Object { $_ -gt $FailedAt } | Sort-Object | Select-Object -First 1
+        if ($reset) { return $reset.ToString('o') }
+    }
+}
+
+function Get-ReviewProviderFailure {
+    param(
+        [string]$Provider, [string]$Model, [string]$Response, [string]$Stderr, [int]$ExitCode,
+        [string]$FallbackMessage, [datetimeoffset]$FailedAt = [datetimeoffset]::UtcNow,
+        [TimeZoneInfo]$TimeZone = [TimeZoneInfo]::Local
+    )
+
+    $failure = @{ reason = 'provider_error'; provider = $Provider; model = $Model; exit_code = $ExitCode }
+    $messages = [Collections.Generic.List[string]]::new()
+    $completed = $malformed = $reportedError = $modelRan = $false
+    $codexError = $codexFailed = $null
+    $codexMessages = [Collections.Generic.List[string]]::new()
+    $structuredOutputError = $false
+    $structuredOutputMessage = $null
+    foreach ($line in $Response -split '\r?\n') {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        try { $event = ConvertFrom-Json -InputObject $line -ErrorAction Stop }
+        catch {
+            $malformed = $true
+            continue
+        }
+        $detail = switch ($Provider) {
+            'codex' {
+                if ($event.type -eq 'error') {
+                    $codexError = $event
+                    if ($event.message) { $codexMessages.Add($event.message.Trim()) }
+                }
+                if ($event.type -eq 'turn.failed') {
+                    $codexFailed = $event
+                    if ($event.error.message) { $codexMessages.Add($event.error.message.Trim()) }
+                }
+                if ($event.type -eq 'turn.completed') { $completed = $true }
+                if ($event.type -like 'item.*') { $modelRan = $true }
+            }
+            'claude' {
+                if ($event.type -eq 'rate_limit_event' -and $event.rate_limit_info.status -eq 'rejected') {
+                    $failure.reason = 'usage_limit'
+                    $limit = $event.rate_limit_info
+                    $failure.Remove('limit_window')
+                    $failure.Remove('resets_at')
+                    if ($limit.rateLimitType) { $failure.limit_window = $limit.rateLimitType }
+                    $seconds = 0L
+                    if ([long]::TryParse($limit.resetsAt, [ref]$seconds) -and $seconds -ge 0 -and $seconds -le 253402300799) {
+                        $failure.resets_at = [datetimeoffset]::FromUnixTimeSeconds($seconds).ToString('o')
+                    }
+                }
+                if ($event.type -eq 'result') {
+                    if ($event.is_error -or $event.subtype -ne 'success') {
+                        $reportedError = $true
+                        $event.errors; $event.error; $event.error.message; $event.message; $event.result
+                    } else { $completed = $true }
+                }
+                if ($event.type -eq 'assistant') { $modelRan = $true }
+            }
+            'agy' {
+                if ($event.event -eq 'result' -and $event.result.status -eq 'ERROR') {
+                    $reportedError = $true
+                    $event.result.error; $event.result.error.message; $event.result.message
+                }
+                if ($event.event -eq 'result' -and $event.result.status -eq 'SUCCESS') { $completed = $true }
+                if ($event.event -eq 'result' -and $event.result.num_turns -gt 0) { $modelRan = $true }
+            }
+        }
+        $eventMessages = @($detail | Where-Object { $_ -is [string] -and $_.Trim() })
+        if ($Provider -eq 'claude' -and $event.type -eq 'result' -and $event.subtype -eq 'error_max_structured_output_retries') {
+            $structuredOutputError = $true
+            $structuredOutputMessage = $eventMessages | Select-Object -First 1
+        } else {
+            foreach ($message in $eventMessages) { $messages.Add($message.Trim()) }
+        }
+    }
+    if ($Provider -eq 'codex') {
+        $reportedError = $null -ne $codexFailed -or (!$completed -and $null -ne $codexError)
+        if ($reportedError) {
+            $message = if ($codexFailed.error.message) { $codexFailed.error.message } else { $codexError.message }
+            if ($message) { $messages.Add($message.Trim()) }
+        }
+    }
+    $providerMessage = $messages | Select-Object -First 1
+    $usagePattern = switch ($Provider) {
+        'codex' { '\busage limit\b' }
+        'claude' { '\b(?:usage limit|hit your limit)\b' }
+        'agy' { '\b(?:quota|RESOURCE_EXHAUSTED|rate limit|usage limit)\b' }
+    }
+    $diagnostics = @(if ($Provider -eq 'codex' -and $reportedError) { $codexMessages } else { $messages })
+    $usageCandidates = $diagnostics
+    if ($Stderr.Trim()) {
+        $messages.Add($Stderr.Trim())
+        $diagnostics += $Stderr.Trim()
+        if (!$completed -and $Provider -ne 'claude' -and $Stderr -match $usagePattern) {
+            $usageCandidates += $Stderr.Trim()
+        }
+    }
+    $usageMessages = @($usageCandidates | Where-Object { $_ -match $usagePattern })
+    $setupMessage = $diagnostics | Where-Object {
+        $_ -match '(?:invalid|unsupported|unknown|unrecognized) (?:model|effort)\b|\bmodel\b.*(?:conflicts with --effort|is not supported|is not available|not found)|(?:unexpected|unknown|unrecognized) (?:argument|option)' -or
+            ($Provider -eq 'codex' -and $_ -match '\b(?:model_reasoning_effort|Error loading config\.toml)\b')
+    } | Select-Object -First 1
+    if ($failure.reason -eq 'usage_limit' -or $usageMessages.Count) {
+        $failure.reason = 'usage_limit'
+        $failure.message = if ($usageMessages.Count) { $usageMessages[0] } elseif ($providerMessage) { $providerMessage }
+            else { 'The provider rejected the request because the usage limit was reached.' }
+        if ($Provider -eq 'codex') {
+            foreach ($message in $usageCandidates) {
+                if ($message -notmatch '\btry again at\b') { continue }
+                $failure.message = $message
+                $reset = Get-CodexUsageReset $message $FailedAt $TimeZone
+                if ($reset) {
+                    $failure.resets_at = $reset
+                    break
+                }
+            }
+        }
+    } elseif ($structuredOutputError) {
+        $failure.reason = 'invalid_output'
+        $failure.message = if ($structuredOutputMessage) { $structuredOutputMessage.Trim() } else { $FallbackMessage }
+    } elseif (!$completed -and !$modelRan -and $setupMessage) {
+        $failure.reason = 'setup'
+        $failure.message = $setupMessage
+    } elseif ($ExitCode -eq 0 -and !$reportedError -and ($completed -or $malformed)) {
+        $failure.reason = 'invalid_output'
+        $failure.message = $FallbackMessage
+    } else {
+        $failure.message = if ($messages.Count) { $messages[0] } else { $FallbackMessage }
+    }
+    $failure
+}
+
 function ConvertFrom-ReviewProviderTurn([string]$Provider, [string]$Response, [guid]$SessionId) {
     $cost = $null
     $actualId = [guid]::Empty

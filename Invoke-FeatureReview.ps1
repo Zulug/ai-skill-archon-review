@@ -79,7 +79,7 @@ try {
         -Feature $Feature -VcsGuide $vcsGuide -Corrections $Corrections `
         -ContinueFrom $ContinueFrom -EvidenceRoot $EvidenceRoot -Run $run
 } catch {
-    Write-ReviewRunFailure $run $launch $_.Exception.Message
+    Write-ReviewRunFailure $run $launch $_.Exception.Message $_.Exception.Data['ReviewFailure']
     throw
 } finally {
     $lease.Dispose()

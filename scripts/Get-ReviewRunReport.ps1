@@ -55,6 +55,7 @@ $current = Read-ReviewTranscript $Transcript
 $start = $current.Start
 $events = $current.Events
 $done = $events | Where-Object type -eq 'workflow_complete' | Select-Object -Last 1
+$failures = @($events | Where-Object type -eq 'node_failed')
 
 # Providers bill each kind of token at its own rate, so the report keeps them apart and gives no
 # combined input figure. The raw input count includes cache reads and cache writes; uncached
@@ -300,7 +301,7 @@ function Get-TriagedFindings($Issues, $CurrentSources, $PreviousOpenSourceIds) {
 
 $steps = @(foreach ($node in $completedNodes) {
     $binding = $node.execution.binding
-    if (!$binding.provider) { continue }
+    if (!$binding.provider -and $done) { continue }
     [pscustomobject]@{
         Step = $node.step
         Provider = $binding.provider
@@ -321,13 +322,16 @@ $steps = @(foreach ($node in $completedNodes) {
 # Subtract the session's earlier turns so each resumed step shows its own usage.
 $problems = [Collections.Generic.List[string]]::new()
 if ($current.Truncated) { $problems.Add('The final transcript record is incomplete. The report uses the complete records.') }
-if (!$done) {
-    $failures = @($events | Where-Object type -eq 'node_failed')
-    foreach ($failure in $failures) { $problems.Add("$($failure.step): $($failure.message)") }
-    if (!$failures.Count -and !$current.Truncated) {
-        $failure = $events | Where-Object type -eq 'workflow_failed' | Select-Object -Last 1
-        if ($failure) { $problems.Add($failure.message) } else { $problems.Add('The run has no completion event yet.') }
-    }
+foreach ($failure in $failures) {
+    $class = if ($failure.reason) { $failure.reason } else { 'interrupted' }
+    $problems.Add("$($failure.step): ${class}: $($failure.message)")
+}
+if (!$done -and !$failures.Count -and !$current.Truncated) {
+    $failure = $events | Where-Object type -eq 'workflow_failed' | Select-Object -Last 1
+    if ($failure.Reason) {
+        $problems.Add("$($failure.Reason.Step): $($failure.Reason.Class): $($failure.Reason.Message)")
+    } elseif ($failure) { $problems.Add($failure.message) }
+    else { $problems.Add('The run has no completion event yet.') }
 }
 $assessmentGroups = Get-AssessmentGroups $outputs $reviewerLetters
 $currentSources = @(Get-SourceFindings $outputs $reviewerLetters $assessmentGroups)
@@ -343,9 +347,7 @@ if ($outputs.triage -and $null -ne $outputs.triage.issues) {
         $problems.Add("Could not use triage output. $($_.Exception.Message) Returning unmerged findings.")
     }
 } elseif ($done.status -eq 'completed') {
-    $failure = $events | Where-Object { $_.type -eq 'node_failed' -and $_.step -eq 'triage' } | Select-Object -Last 1
-    $detail = if ($failure) { " $($failure.message)" }
-    $problems.Add("Missing triage output. Returning unmerged findings.$detail")
+    $problems.Add('Missing triage output. Returning unmerged findings.')
 }
 if (!$triageAvailable) {
     $findings = @(foreach ($source in $currentSources) {
@@ -540,6 +542,12 @@ $missingOutputs = @(if ($implementer.Status -ne 'blocked') {
 })
 if ($done -and $missingOutputs.Count) {
     $problems.Insert(0, "The run completed, but these outputs are missing: $($missingOutputs -join ', '). Their verdicts are unknown.")
+}
+if (!$done -or $missingOutputs.Count) {
+    foreach ($step in $steps) {
+        $node = $nodesByStep[$step.Step]
+        $step | Add-Member -NotePropertyMembers @{ SessionId = $node.session_id; Output = $node.output }
+    }
 }
 
 $report = [ordered]@{
