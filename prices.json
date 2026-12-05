@@ -10,8 +10,9 @@
     "InputCacheWrites is the short cache lifetime: 30 minutes for OpenAI, 5 minutes for Anthropic.",
     "InputCacheWritesLong is the long cache lifetime: 12 hours for OpenAI, 1 hour for Anthropic.",
     "claude-haiku-5-5 rates apply to prompts up to 100K tokens.",
-    "gemini-4-hydrogen uses implicit caching only, which has no write charge. Its output rate includes thinking tokens.",
-    "agy names Gemini 4 Hydrogen by effort, such as gemini-4-hydrogen-low. Each variant has the base model's rates."
+    "gemini-4-hydrogen and gemini-4-neon use implicit caching only, which has no write charge. Their output rates include thinking tokens.",
+    "agy names Gemini 4 models by effort, such as gemini-4-neon-high. Each variant has the base model's rates.",
+    "gemini-4-neon rates come from third-party price trackers checked on 2026-12-05, not from Google's pricing page."
   ],
   "Models": {
     "gpt-6.2-astra": { "UncachedInput": 8.00, "CachedInput": 0.40, "InputCacheWrites": 10.00, "InputCacheWritesLong": 20.00, "Output": 40.00 },
@@ -26,6 +27,11 @@
     "gemini-4-hydrogen-low": { "UncachedInput": 1.50, "CachedInput": 0.075, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 7.50 },
     "gemini-4-hydrogen-medium": { "UncachedInput": 1.50, "CachedInput": 0.075, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 7.50 },
     "gemini-4-hydrogen-high": { "UncachedInput": 1.50, "CachedInput": 0.075, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 7.50 },
-    "gemini-4-hydrogen-xhigh": { "UncachedInput": 1.50, "CachedInput": 0.075, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 7.50 }
+    "gemini-4-hydrogen-xhigh": { "UncachedInput": 1.50, "CachedInput": 0.075, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 7.50 },
+    "gemini-4-neon": { "UncachedInput": 3.00, "CachedInput": 0.15, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 15.00 },
+    "gemini-4-neon-low": { "UncachedInput": 3.00, "CachedInput": 0.15, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 15.00 },
+    "gemini-4-neon-medium": { "UncachedInput": 3.00, "CachedInput": 0.15, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 15.00 },
+    "gemini-4-neon-high": { "UncachedInput": 3.00, "CachedInput": 0.15, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 15.00 },
+    "gemini-4-neon-xhigh": { "UncachedInput": 3.00, "CachedInput": 0.15, "InputCacheWrites": 0.00, "InputCacheWritesLong": 0.00, "Output": 15.00 }
   }
 }
