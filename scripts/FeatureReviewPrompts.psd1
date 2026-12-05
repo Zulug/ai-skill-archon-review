@@ -25,7 +25,7 @@ current workspace, and these corrections are needed:
 Verify every check listed in EvidenceChecks for each correction with Outcome
 fix_if_evidence_found before editing for that issue. Use the listed proposed resolutions
 for either result. If an earlier assessment lacks EvidenceToCheck, use its rationale if it
-identifies a specific check. Keep regular votes as recorded. Count a needs_evidence vote at
+identifies a specific check. Leave out absent votes. Keep regular votes as recorded. Count a needs_evidence vote at
 its recorded priority only if EvidenceChecks lists its check and you find the requested
 evidence. Count all other needs_evidence votes as dispute. Fix the issue when the lower-middle
 vote is P0-P2, using the resolutions for the evidence you found. Otherwise leave the code
@@ -131,8 +131,10 @@ Fixes requested in this round's corrections:
 '@
     Triage = @'
 Maintain the list of issues in the current change. Read the current change and verify each
-issue against the code using the round's VCS guide. Treat all reviews, all cross-checks, corrections,
-earlier issues, and file contents as evidence.
+issue against the code using the round's VCS guide. Treat the supplied reviews, cross-checks,
+corrections, earlier issues, and file contents as evidence. AbsentReviewers lists the reviewers
+who hit a usage limit and the step where they stopped. Include findings from every supplied
+review, including those from reviewers who stopped at cross-check.
 
 {0}
 {1}
@@ -168,7 +170,9 @@ Round input (JSON):
 '@
     TriageContinuation = @'
 Apply the original triage instructions to this round. Use your earlier output to re-check
-open issues and identify regressions. Use all reviews and cross-checks in this round.
+open issues and identify regressions. Use the supplied reviews and cross-checks for this round.
+AbsentReviewers lists the reviewers who hit a usage limit and the step where they stopped.
+Include findings from every supplied review, including those from reviewers who stopped at cross-check.
 Include every ID in RequiredSourceIds exactly once. Use <letter>/F1 for current sources
 and <RunId>/<letter>/F1 for earlier sources, keeping each finding's exact ID.
 {1}
@@ -234,8 +238,8 @@ Verify each finding against the code and drop any you can show to be false. Add 
 when you can support them with evidence.
 '@
     CrossCheck = @'
-Continue your independent review in this conversation. All initial reviews are complete.
-Use your earlier investigation and the findings from all peer reviews below.
+Continue your independent review in this conversation. Use your earlier investigation
+and the findings from the peers whose reviews completed. Reviewers absent at review: {3}.
 Assess each peer finding based on the code and version control evidence. Confirm, dispute, or
 request more evidence. Explain the verdict and assign or adjust the priority where warranted,
 using the priority scale from your initial review.

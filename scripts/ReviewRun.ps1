@@ -76,7 +76,64 @@ function Get-ReviewResume([string]$Transcript, [string]$Workspace) {
             $retries[$event.step] = $event
         }
     }
-    @{ Source = $source; Pause = $pause; Completed = $completed; Retries = $retries }
+    $absent = Get-ReviewAbsences $source.RoundEvents
+    Remove-ReviewPhaseAbsences $absent $pause.next_phase
+    @{ Source = $source; Pause = $pause; Completed = $completed; Retries = $retries; Absent = $absent }
+}
+
+function Remove-ReviewPhaseAbsences($Absent, [string]$Phase) {
+    $steps = switch ($Phase) {
+        'reviews' { 'review_*' }
+        'cross_checks' { 'cross_check_*' }
+    }
+    if (!$steps) { return }
+    foreach ($side in @($Absent.Keys)) {
+        if ($Absent[$side].step -clike $steps) { $Absent.Remove($side) }
+    }
+}
+
+function Get-ReviewAbsences($Events) {
+    $absent = @{}
+    $previous = $null
+    foreach ($event in $Events) {
+        if ($event.type -eq 'workflow_start' -and $event.resume_from -and $previous.type -eq 'workflow_paused') {
+            Remove-ReviewPhaseAbsences $absent $previous.next_phase
+        } elseif ($event.type -eq 'reviewer_absent') {
+            $absent[$event.letter] = $event
+        } elseif ($event.type -eq 'node_complete' -and $event.step -cmatch '^(review|cross_check)_([a-z])$') {
+            $side = $Matches[2]
+            if ($absent[$side].step -eq $event.step) { $absent.Remove($side) }
+        }
+        $previous = $event
+    }
+    $absent
+}
+
+function Get-ReviewReviewerStates([string[]]$Letters, $Models, $Absent, $Nodes, [switch]$HistoryUnavailable) {
+    foreach ($side in $Letters) {
+        $failure = $Absent[$side]
+        $model = $Models.$side
+        $binding = $Nodes["review_$side"].execution.binding
+        [pscustomobject]@{
+            Letter = $side
+            Provider = $model.Provider ?? $failure.provider ?? $binding.provider
+            Model = $model.Model ?? $failure.model ?? $binding.model.requested
+            Status = if ($failure) { 'absent' }
+                elseif ($HistoryUnavailable -and !$Nodes.ContainsKey("review_$side") -and !$Nodes.ContainsKey("cross_check_$side")) { 'unavailable' }
+                else { 'active' }
+            Reason = if ($failure) { ConvertTo-ReviewFailureReason $failure }
+            Step = $failure.step
+        }
+    }
+}
+
+function Get-ReviewRecordedSession($Node) {
+    if (!$Node) { return }
+    $binding = $Node.execution.binding
+    @{
+        Provider = $binding.provider; Model = $binding.model.requested; Effort = $binding.effort
+        SessionId = $Node.session_id; Tokens = $Node.tokens; CostUsd = $Node.cost_usd
+    }
 }
 
 function Get-ReviewContinuation([string]$Transcript, [string]$Workspace) {
@@ -101,14 +158,38 @@ function Get-ReviewContinuation([string]$Transcript, [string]$Workspace) {
         if ($source.MissingReviewOutputs.Count) {
             throw "The earlier run is missing review outputs: $($source.MissingReviewOutputs -join ', '). RunId=$($source.RunId)"
         }
+        $absentLetters = @($source.Reviewers | Where-Object Status -eq 'absent' | ForEach-Object Letter)
+        $returning = [Collections.Generic.List[string]]::new()
         foreach ($side in $source.ReviewerLetters) {
             $session = $source.ReviewerSessions.$side
             $id = [guid]::Empty
             if (!$session.Provider -or !$session.Model -or !$session.Effort -or
                 ![guid]::TryParseExact($session.SessionId, 'D', [ref]$id) -or $id -eq [guid]::Empty) {
-                throw "The earlier run has no reviewer $side session to continue. RunId=$($source.RunId)"
+                if ($side -cnotin $absentLetters) { throw "The earlier run has no reviewer $side session to continue. RunId=$($source.RunId)" }
+                $returning.Add($side)
+                $session = $source.ReviewerModels.$side
             }
-            $reviewers[$side] = $session
+            if ($session) { $reviewers[$side] = $session }
+        }
+        $path = $source.ContinueFrom
+        $sessionRuns = [Collections.Generic.HashSet[string]]::new($seen)
+        while ($returning.Count -and $path) {
+            $earlier = Read-ReviewRoundTranscript $path $Workspace
+            if (!$sessionRuns.Add($earlier.RunId)) { throw "The continuation history repeats a run. RunId=$($earlier.RunId)" }
+            for ($i = $earlier.RoundEvents.Count - 1; $i -ge 0 -and $returning.Count; $i--) {
+                $event = $earlier.RoundEvents[$i]
+                if ($event.type -ne 'node_complete' -or $event.step -cnotmatch '^(review|cross_check)_([a-z])$') { continue }
+                $side = $Matches[2]
+                if (!$returning.Contains($side)) { continue }
+                $session = Get-ReviewRecordedSession $event
+                $id = [guid]::Empty
+                if ($session.Provider -and $session.Model -and $session.Effort -and
+                    [guid]::TryParseExact($session.SessionId, 'D', [ref]$id) -and $id -ne [guid]::Empty) {
+                    $reviewers[$side] = $session
+                    [void]$returning.Remove($side)
+                }
+            }
+            $path = $earlier.Start.continue_from
         }
     } else {
         foreach ($side in $source.ReviewerLetters) {
@@ -515,7 +596,7 @@ function Get-ReviewTerminalEvent($Run) {
                     # Missing triage is reported in Problems. Unmerged review findings are still ready.
                     } elseif ($report.Completed -and $last.status -eq 'completed' -and
                         ($launch.Mode -eq 'review' -or $report.Implementer.Status -eq 'implemented') -and
-                        !$report.MissingReviewOutputs.Count) {
+                        !$report.MissingReviewOutputs.Count -and @($report.Reviewers | Where-Object Status -eq 'active').Count -ge 2) {
                         $type = 'findings_ready'
                     } elseif ($report.MissingReviewOutputs.Count) {
                         $failureStep = $report.MissingReviewOutputs[0]
@@ -532,11 +613,15 @@ function Get-ReviewTerminalEvent($Run) {
                 if ($partial) { $message += ' The final transcript line was incomplete.' }
                 $active = [ordered]@{}
                 $failed = [Collections.Generic.List[object]]::new()
-                foreach ($line in Get-Content -LiteralPath $Run.Transcript -Encoding UTF8) {
-                    $entry = $line | ConvertFrom-Json
+                $entries = @(Get-Content -LiteralPath $Run.Transcript -Encoding UTF8 | ConvertFrom-Json)
+                $absentSteps = @((Get-ReviewAbsences $entries).Values | ForEach-Object step)
+                foreach ($entry in $entries) {
                     if ($entry.type -eq 'node_start') { $active[$entry.step] = $entry }
-                    elseif ($entry.type -in 'node_complete', 'node_failed') { $active.Remove($entry.step) }
-                    if ($entry.type -eq 'node_failed' -and $entry.step -ne 'triage') { $failed.Add($entry) }
+                    elseif ($entry.type -in 'node_complete', 'node_failed', 'reviewer_absent') { $active.Remove($entry.step) }
+                    if ($entry.type -eq 'node_failed' -and $entry.step -ne 'triage' -and
+                        !($entry.reason -eq 'usage_limit' -and $entry.step -cin $absentSteps)) {
+                        $failed.Add($entry)
+                    }
                 }
                 foreach ($entry in $active.Values) {
                     $binding = $entry.execution.binding

@@ -58,6 +58,8 @@ function Get-UsageDelta($Total, $Prior) {
 }
 
 $reviewerLetters = $current.ReviewerLetters
+$absent = Get-ReviewAbsences $events
+$reviewedLetters = @($reviewerLetters | Where-Object { $absent[$_].step -cnotlike 'review_*' })
 $expected = @{}
 foreach ($side in $reviewerLetters) {
     $expected["review_$side"] = 'findings'
@@ -88,7 +90,7 @@ function Get-AssessmentGroups($Outputs, [string[]]$ReviewerLetters) {
     $groups
 }
 
-function Get-SourceFindings($Outputs, [string[]]$ReviewerLetters, $AssessmentGroups) {
+function Get-SourceFindings($Outputs, [string[]]$ReviewerLetters, $AssessmentGroups, $Absent) {
     foreach ($origin in $ReviewerLetters) {
         foreach ($finding in $Outputs["review_$origin"].findings) {
             $id = "$origin/$($finding.id)"
@@ -97,7 +99,8 @@ function Get-SourceFindings($Outputs, [string[]]$ReviewerLetters, $AssessmentGro
                 $assessment = if ($group -and $group[$id].Count -eq 1) { $group[$id][0] }
                 [pscustomobject]@{
                     Reviewer = "cross_check_$peer"
-                    Verdict = if ($assessment) { $assessment.verdict }
+                    Verdict = if ($Absent.ContainsKey($peer)) { 'absent' }
+                        elseif ($assessment) { $assessment.verdict }
                         elseif ($AssessmentGroups.ContainsKey($peer)) { 'not_assessed' }
                         else { 'cross_check_unavailable' }
                     Priority = $assessment.priority
@@ -119,9 +122,10 @@ function Get-SourceFindings($Outputs, [string[]]$ReviewerLetters, $AssessmentGro
                         'confirmed' { $priority }
                         'disputed' { 'dispute' }
                         'needs_evidence' { "needs_evidence:$priority" }
+                        'absent' { 'absent' }
                     }
                 })
-                ExpectedVotes = $ReviewerLetters.Count
+                ExpectedVotes = $ReviewerLetters.Count - $Absent.Count + [int]$Absent.ContainsKey($origin)
                 Assessments = $assessments
             }
         }
@@ -129,6 +133,7 @@ function Get-SourceFindings($Outputs, [string[]]$ReviewerLetters, $AssessmentGro
 }
 
 function Get-MedianPriority([string[]]$Votes, [switch]$Optimistic) {
+    $Votes = @($Votes -cne 'absent')
     $rankedVotes = if ($Optimistic) {
         $Votes -creplace '^needs_evidence:', ''
     } else {
@@ -175,7 +180,7 @@ function Get-ConditionalEvidenceChecks($Sources) {
 
 function ConvertTo-ReportFinding($Issue, $Sources) {
     $votes = @($Sources | ForEach-Object Votes)
-    $completeVotes = @($Sources | Where-Object { $_.Votes.Count -ne $_.ExpectedVotes }).Count -eq 0
+    $completeVotes = @($Sources | Where-Object { @($_.Votes -cne 'absent').Count -ne $_.ExpectedVotes }).Count -eq 0
     $isOpen = $Issue.Status -cne 'resolved'
     $decision = if (!$completeVotes) {
         @{ Outcome = 'not_fixed'; Priority = $null }
@@ -227,8 +232,10 @@ function Get-TriagedFindings($Issues, $CurrentSources, $PreviousOpenSourceIds) {
             foreach ($node in $earlier.RoundEvents) {
                 if ($node.type -ceq 'node_complete') { $earlierOutputs[$node.step] = $node.output }
             }
-            $earlierGroups = Get-AssessmentGroups $earlierOutputs $earlier.ReviewerLetters
-            foreach ($source in Get-SourceFindings $earlierOutputs $earlier.ReviewerLetters $earlierGroups) {
+            $earlierAbsent = Get-ReviewAbsences $earlier.RoundEvents
+            $earlierReviewed = @($earlier.ReviewerLetters | Where-Object { $earlierAbsent[$_].step -cnotlike 'review_*' })
+            $earlierGroups = Get-AssessmentGroups $earlierOutputs $earlierReviewed
+            foreach ($source in Get-SourceFindings $earlierOutputs $earlier.ReviewerLetters $earlierGroups $earlierAbsent) {
                 $source.Id = "$($earlier.RoundId)/$($source.Id)"
                 $sources.Add($source.Id, $source)
             }
@@ -296,7 +303,17 @@ $steps = @(foreach ($node in $completedNodes) {
 $problems = [Collections.Generic.List[string]]::new()
 if ($current.Truncated) { $problems.Add('The final transcript record is incomplete. The report uses the complete records.') }
 foreach ($problem in $events | Where-Object type -eq 'workspace_changed') { $problems.Add($problem.message) }
+$reviewers = @(Get-ReviewReviewerStates $reviewerLetters $start.reviewer_models $absent $nodesByStep)
+$absentSteps = @(foreach ($reviewer in $reviewers | Where-Object Status -eq 'absent') {
+    $reset = if ($reviewer.Reason.ResetsAt -is [datetime]) { $reviewer.Reason.ResetsAt.ToUniversalTime().ToString('o') }
+        elseif ($reviewer.Reason.ResetsAt) { $reviewer.Reason.ResetsAt } else { 'unknown' }
+    $problem = "Reviewer $($reviewer.Letter) absent at $($reviewer.Step) ($($reviewer.Reason.Class)). Reset time $reset."
+    if ($reviewer.Reason.Message) { $problem += " $($reviewer.Reason.Message)" }
+    $problems.Add($problem)
+    $reviewer.Step
+})
 $currentFailureProblems = @(foreach ($failure in $failures) {
+    if ($failure.reason -eq 'usage_limit' -and $failure.step -cin $absentSteps) { continue }
     $class = if ($failure.reason) { $failure.reason } else { 'interrupted' }
     $problem = "$($failure.step): ${class}: $($failure.message)"
     $problems.Add($problem)
@@ -310,8 +327,8 @@ if ($last.type -eq 'workflow_failed') {
 } elseif (!$done -and !$paused -and !$currentFailureProblems.Count -and !$current.Truncated) {
     $problems.Add('The run has no completion event yet.')
 }
-$assessmentGroups = Get-AssessmentGroups $outputs $reviewerLetters
-$currentSources = @(Get-SourceFindings $outputs $reviewerLetters $assessmentGroups)
+$assessmentGroups = Get-AssessmentGroups $outputs $reviewedLetters
+$currentSources = @(Get-SourceFindings $outputs $reviewerLetters $assessmentGroups $absent)
 $triageAvailable = $false
 $resolved = @()
 if ($outputs.triage -and $null -ne $outputs.triage.issues) {
@@ -337,10 +354,10 @@ if (!$triageAvailable) {
     })
 }
 # A repeated ID leaves that finding not_assessed above.
-foreach ($checker in $reviewerLetters) {
+foreach ($checker in $reviewedLetters) {
     $group = $assessmentGroups[$checker]
     if (!$group) { continue }
-    $peers = @($reviewerLetters -cne $checker)
+    $peers = @($reviewedLetters -cne $checker)
     foreach ($origin in $peers) {
         if (!$outputs.ContainsKey("review_$origin")) { continue }
         $ids = @($outputs["review_$origin"].findings | ForEach-Object { "$origin/$($_.id)" })
@@ -512,7 +529,11 @@ if ($implementNode) {
 }
 
 $missingOutputs = @(if ($implementer.Status -ne 'blocked') {
-    $expected.Keys | Where-Object { $null -eq $outputs[$_].($expected[$_]) } | Sort-Object
+    $expected.Keys | Where-Object {
+        $side = $_[-1].ToString()
+        $null -eq $outputs[$_].($expected[$_]) -and $_ -cnotin $absentSteps -and
+            !($_ -clike 'cross_check_*' -and $side -cnotin $reviewedLetters)
+    } | Sort-Object
 })
 if ($done -and $missingOutputs.Count) {
     $problems.Insert(0, "The run completed, but these outputs are missing: $($missingOutputs -join ', '). Their verdicts are unknown.")
@@ -548,6 +569,7 @@ $report = [ordered]@{
     PricesAsOf = $(if ($prices) { $prices.AsOf })
     MissingTokenSteps = $missingTokenSteps
     MissingReviewOutputs = $missingOutputs
+    Reviewers = $reviewers
     Problems = @($problems)
     Steps = $steps
     Findings = $findings
@@ -565,13 +587,8 @@ if ($IncludeContinuation) {
     $report.TriageSession = $null
     foreach ($side in $reviewerLetters + 'triage') {
         $node = if ($side -eq 'triage') { $nodesByStep.triage } else { $nodesByStep["cross_check_$side"] }
-        $session = if ($node) {
-            $binding = $node.execution.binding
-            @{
-                Provider = $binding.provider; Model = $binding.model.requested; Effort = $binding.effort
-                SessionId = $node.session_id; Tokens = $node.tokens; CostUsd = $node.cost_usd
-            }
-        }
+        if (!$node -and $absent.ContainsKey($side)) { $node = $nodesByStep["review_$side"] }
+        $session = Get-ReviewRecordedSession $node
         if ($side -eq 'triage') { $report.TriageSession = $session }
         else { $report.ReviewerSessions[$side] = $session }
     }

@@ -4,8 +4,8 @@ Implemented. The pipeline uses every `@reviewer-<letter>` alias in `models.yaml`
 
 ## Cross-check volume
 
-Each reviewer assesses every finding of every other reviewer, never its own. With *k* reviewers
-and *N* findings in total, the cross-checks produce *(k − 1) × N* verdicts: *N* with two
+Each active cross-checker assesses every finding from completed peer reviews. If all *k* reviewers
+complete both steps with *N* findings in total, the cross-checks produce *(k − 1) × N* verdicts: *N* with two
 reviewers, *2N* with three. *N* also grows, mostly with duplicates.
 
 ## Priority of a finding
@@ -18,8 +18,13 @@ The finder votes its proposed priority. Each peer contributes a cross-check vote
 - A peer that asks for evidence names what to check and proposes a resolution for each result.
   Its vote is recorded as `needs_evidence:<Px>`. The priority applies if the evidence is found.
   `unassigned` uses that source finding's proposed priority.
+- A reviewer absent at review or cross-check contributes an `absent` vote and verdict to
+  each peer finding. If it completed its review, its findings keep their finder votes and
+  the working peers assess them.
 
-The report computes two medians over the same votes. Priorities rank P0 > P1 > P2 > P3 > dispute.
+The report excludes `absent` votes from both medians. A completed round has at least two
+working reviewers, so each finding has at least two expected votes. Priorities rank
+P0 > P1 > P2 > P3 > dispute.
 The optimistic median counts a needs-evidence vote at its recorded priority. The pessimistic
 median ranks it with dispute. When both vote types tie at the median, the report uses `dispute`.
 Both medians use the lower middle vote for an even count.
@@ -36,6 +41,9 @@ missing, the report keeps the available votes and leaves priority unknown. The o
 | Votes | Outcome | Priority |
 |---|---|---|
 | P1, P2 | `fix` | P2 |
+| P1, P2, absent | `fix` | P2 |
+| P1, needs_evidence:P2, absent, absent | `fix_if_evidence_found` | P2 |
+| P1, P3, absent | `not_fixed` | P3 |
 | P1, needs_evidence:P1 | `fix_if_evidence_found` | P1 |
 | P1, needs_evidence:P3 | `not_fixed` | needs_evidence |
 | needs_evidence:P1, needs_evidence:P2 | `fix_if_evidence_found` | P2 |
@@ -54,7 +62,7 @@ needs_evidence:P1, the report keeps both checks because either one can bring the
 or higher. Every conditional fix has at least one check. The report retains all votes and
 their priorities.
 
-The implementer verifies the listed checks before editing. A listed vote counts at its priority
+The implementer verifies the listed checks before editing and excludes `absent` votes. A listed vote counts at its priority
 when the evidence is found. All other needs-evidence votes count as dispute. The implementer fixes
 the issue when the resulting median is P0–P2. It reports `not_found` when the median falls below P2
 and records what it checked and found for each listed check.
@@ -92,11 +100,13 @@ user. The report still computes the outcome from the source votes.
 
 ## Orchestration changes
 
-- The pipeline runs one review step and one cross-check step per reviewer. Cross-checks start
-  after all reviews finish.
-- Each cross-check assesses every peer finding exactly once. It uses the reviewer's prefix
-  in the finding ID, such as `b/F1`.
-- Continue uses the reviewer set and bindings recorded in the source run's history.
+- The pipeline marks a reviewer absent for the round when its review or cross-check hits
+  a usage limit. It continues with at least two active reviewers and pauses below two.
+- Cross-checks run among reviewers that completed their reviews. Each assesses every finding
+  from those peers exactly once. It uses the reviewer's prefix in the finding ID, such as
+  `b/F1`. Triage receives the completed reviews and cross-checks and the list of absences.
+- Continue tries the full reviewer set again with the recorded bindings. A returning reviewer
+  resumes its latest completed session in the run history or starts fresh with the earlier issues.
 
 ## Independence and cost
 

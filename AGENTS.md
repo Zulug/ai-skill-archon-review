@@ -1,6 +1,6 @@
 # Feature review
 
-This repository contains the feature-review skill that implements or reviews changes in a Git or Plastic SCM workspace. At least two reviewers review the changes independently. Each cross-checks every other reviewer's findings.
+This repository contains the feature-review skill that implements or reviews changes in a Git or Plastic SCM workspace. Reviewers work independently, then cross-check findings from completed peer reviews. The run continues after reviewer usage limits while at least two reviewers remain active.
 
 - [SKILL.md](SKILL.md) defines how to run the skill and report its results.
 - [Invoke-FeatureReview.ps1](Invoke-FeatureReview.ps1) launches the PowerShell pipeline in the target workspace.
@@ -37,6 +37,8 @@ The fix rule is defined under "Priority of a finding" in [docs/multi-reviewer-de
 
 IMP-3 updates implement-ticket to use the precomputed shape, read `Status`, `SourceIds`, `Resolved`, and `SuspectedFalsePositive`, and leave the open issues and fixes lists to feature-review. It uses `Outcome` to select corrections and passes the issue's `Outcome`, `Key`, `Votes`, and `EvidenceChecks` for conditional fixes.
 
+IMP-8 adds `Reviewers` to every report. Each entry has `Letter`, `Provider`, `Model`, `Status` (`active` or `absent`), `Reason`, and `Step`. An absence adds a `Problems` entry naming the reviewer, step, and reset time when known. `MissingReviewOutputs` excludes outputs skipped or lost to a recorded absence. An absent reviewer's completed findings keep their finder votes. Its peer votes and assessment verdicts are `absent`. Both medians exclude `absent` votes. The implement-ticket consumer needs to pass through `Reviewers` and preserve `absent` votes and verdicts while excluding those votes from any conditional fix median.
+
 Changes to the report contract or fix rule need a matching change in implement-ticket. Agents in a pipeline run edit only this workspace. If your change affects the report contract or fix rule, name the matching implement-ticket change in your summary or questions. The user makes it in a separate run in the implement-ticket repository.
 
 Failed terminal events include `Reason`, `Recoverable`, and `NextAction`. `Reason` has `Class` and `Step`, plus `Provider`, `Model`, `LimitWindow`, `ResetsAt`, and `Message` when available. `Recoverable` is `fresh`, `resume`, or `retry`. The implement-ticket round helper passes all three fields from the terminal event into its compact result. `Problems` lists each failed step by name, class, and message, including a failed triage step in a completed run. On failed runs, `Steps` keeps each completed step's output, session ID, and usage.
@@ -45,7 +47,7 @@ IMP-9 consumes the terminal event `Type: paused` with `Reason`, `Recoverable: re
 
 ## Prompt cache
 
-Preserve prompt-cache reuse when changing the pipeline. The initial implementer and the first independent reviews start fresh. A zero cache read on the first model request is expected only for these fresh sessions. Fresh sessions can also hit an existing cache.
+Preserve prompt-cache reuse when changing the pipeline. The initial implementer and the first independent reviews start fresh. A returning reviewer starts fresh when it has no completed session in the round history. A zero cache read on the first model request is expected only for fresh sessions. Fresh sessions can also hit an existing cache.
 
 Each correction resumes the original implementer session. Later reviews and each cross-check resume their own reviewer sessions. Continue resumes the previous triage session when available. Keep the provider, model, effort, tool settings, and output schema consistent across turns.
 

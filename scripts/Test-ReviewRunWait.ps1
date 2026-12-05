@@ -81,6 +81,10 @@ function Test-ReviewerPipeline {
                     Assert-True ($request.RunId -eq $Run.RunId -and $request.Result -eq 'requested' -and
                         $repeat.Result -eq 'already_requested') 'The pause request was not idempotent.'
                 }
+                if ($statusProbe -and $spec.Id -eq $statusProbe.Step) {
+                    $live = & $getStatus -RunId $Run.RunId -EvidenceRoot $evidence | ConvertFrom-Json
+                    $statusProbe.Result = $live
+                }
                 $failureClass = $fixtureFailures[$spec.Id]
                 if ($failureClass) {
                     $exception = [InvalidOperationException]::new('Fixture provider failure.')
@@ -96,10 +100,14 @@ function Test-ReviewerPipeline {
                     'review' {
                         if ($Mode -eq 'continue') {
                             $binding = $originalSessions.$side
+                            $expectedSession = if ($binding.SessionId) { [guid]$binding.SessionId } else { [guid]::Empty }
                             Assert-True ($spec.Provider -ceq $binding.Provider -and $spec.Model -ceq $binding.Model -and
-                                $spec.Effort -ceq $binding.Effort -and $spec.SessionId -eq [guid]$binding.SessionId) "review_$side lost its recorded binding or session."
+                                $spec.Effort -ceq $binding.Effort -and $spec.SessionId -eq $expectedSession) "review_$side lost its recorded binding or session."
+                            if (!$binding.SessionId) {
+                                Assert-True ($spec.Prompt.Contains($Corrections) -and $spec.Prompt.Contains($PreviousOpen[0].SourceIds[0])) 'A fresh returning reviewer did not receive corrections and earlier issues.'
+                            }
                         } else {
-                            Assert-True ($spec.SessionId -eq [guid]::Empty -or $spec.Id -eq $retryStep) "review_$side should start fresh."
+                            Assert-True ($spec.SessionId -eq [guid]::Empty -or $spec.Id -in $retryStep) "review_$side should start fresh."
                         }
                         $fixtureSessions[$side] = $sessionId
                         $finding = $outputs.review_a.findings[0].Clone()
@@ -109,7 +117,10 @@ function Test-ReviewerPipeline {
                     }
                     'cross_check' {
                         Assert-True ($spec.SessionId -eq $fixtureSessions[$side]) "$($spec.Id) resumed another reviewer's session."
-                        $others = @($fixtureLetters -cne $side)
+                        Assert-True ($side -cnotin $fixtureReviewAbsent) "An absent reviewer started $($spec.Id)."
+                        $others = @($fixtureLetters | Where-Object { $_ -cne $side -and $_ -cnotin $fixtureReviewAbsent })
+                        $absentText = if ($fixtureReviewAbsent) { $fixtureReviewAbsent -join ', ' } else { 'none' }
+                        Assert-True ($spec.Prompt.Contains("Reviewers absent at review: $absentText.")) "$($spec.Id) omitted the absent reviewers."
                         $peerFindings = ($spec.Prompt -split 'Peer findings \(JSON\):\s*', 2)[1] | ConvertFrom-Json
                         $expectedIds = @($others | ForEach-Object { "$_/F1" })
                         Assert-True (($peerFindings.id -join ',') -ceq ($expectedIds -join ',')) "$($spec.Id) received incorrect peer IDs."
@@ -135,28 +146,37 @@ function Test-ReviewerPipeline {
                     'triage' {
                         $roundJson = ($spec.Prompt -split 'Round input \(JSON\):\s*', 2)[1]
                         $round = $roundJson | ConvertFrom-Json
-                        $required = @($fixtureLetters | ForEach-Object { "$_/F1" }) + @($PreviousOpen | ForEach-Object SourceIds)
+                        $reviewed = @($fixtureLetters | Where-Object { $_ -cnotin $fixtureReviewAbsent })
+                        $required = @($reviewed | ForEach-Object { "$_/F1" }) + @($PreviousOpen | ForEach-Object SourceIds)
                         Assert-True (($round.RequiredSourceIds -join ',') -ceq ($required -join ',')) 'Triage received incorrect required source IDs.'
                         foreach ($letter in $fixtureLetters) {
-                            Assert-True ($round."review_$letter".findings.id -ceq 'F1' -and
-                                ($round.PSObject.Properties.Name -ccontains "cross_check_$letter")) "Triage did not receive both steps for $letter."
+                            Assert-True (($round.PSObject.Properties.Name -ccontains "review_$letter") -eq ($letter -cin $reviewed) -and
+                                ($round.PSObject.Properties.Name -ccontains "cross_check_$letter") -eq
+                                ($letter -cin $reviewed -and $letter -cnotin $fixtureCheckAbsent)) "Triage received the wrong steps for $letter."
                         }
+                        $absentSteps = @(foreach ($letter in $fixtureLetters) {
+                            if ($letter -cin $fixtureReviewAbsent) { "review_$letter" }
+                            if ($letter -cin $fixtureCheckAbsent) { "cross_check_$letter" }
+                        })
+                        Assert-True (($round.AbsentReviewers.Step -join ',') -ceq ($absentSteps -join ',')) 'Triage received the wrong absences.'
                         if ($fixtureScenario -in 'missing', 'invalid', 'fallback') { return }
                         @{
                             issues = @(foreach ($letter in $fixtureLetters) {
                                 $issue = $merged.Clone()
                                 $issue.Key = $letter
-                                $issue.SourceIds = @("$letter/F1")
-                                if ($Mode -eq 'continue') {
+                                $issue.SourceIds = @(if ($letter -cin $reviewed) { "$letter/F1" })
+                                $earlierIds = @($PreviousOpen | ForEach-Object SourceIds | Where-Object { $_ -clike "*/$letter/F1" })
+                                if ($earlierIds.Count) {
                                     $issue.Status = 'still_open'
-                                    $issue.SourceIds += "$($originalRoundId ?? $originalRun.RunId)/$letter/F1"
+                                    $issue.SourceIds += $earlierIds
                                 }
+                                if (!$issue.SourceIds.Count) { continue }
                                 $issue
                             })
                         }
                     }
                 }
-                if ($spec.Id -eq $retryStep) {
+                if ($spec.Id -in $retryStep) {
                     $expectedSession = if ($spec.Id -eq $freshRetry) { [guid]::Empty } else { $stableSessions[$spec.Id] }
                     Assert-True ($spec.SessionId -eq $expectedSession) "$($spec.Id) did not retry with its recorded session."
                 }
@@ -200,6 +220,8 @@ function Test-ReviewerPipeline {
         $fixtureLetters = @('a', 'b', 'c')
         $fixtureSessions = @{}
         $fixtureFailures = @{}
+        $fixtureReviewAbsent = @()
+        $fixtureCheckAbsent = @()
         $promptFailures = @{
             review_setup = @{ Step = 'review_a'; Model = 'fixture-a'; Completed = 0 }
             cross_check_setup = @{ Step = 'cross_check_a'; Model = 'fixture-a'; Completed = 3 }
@@ -447,8 +469,8 @@ function Test-ReviewerPipeline {
             @{ Pause = 'triage'; Completed = 8 }
             @{ Limit = 'implement'; Next = 'implement'; Completed = 0; ResumeSetup = $true }
             @{ Limit = 'implement'; Next = 'implement'; Completed = 0; Fresh = $true }
-            @{ Limit = 'review_b'; Next = 'reviews'; Completed = 3 }
-            @{ Limit = 'cross_check_b'; Next = 'cross_checks'; Completed = 6 }
+            @{ Limit = 'review_c'; ExtraLimit = 'review_b'; Next = 'reviews'; Completed = 2; ResumeSetup = $true }
+            @{ Limit = 'cross_check_c'; ExtraLimit = 'cross_check_b'; Next = 'cross_checks'; Completed = 5 }
             @{ Limit = 'triage'; Next = 'triage'; Completed = 7 }
         )
         foreach ($case in $cases) {
@@ -461,6 +483,7 @@ function Test-ReviewerPipeline {
             $retryStep = $null
             $freshRetry = if ($case.Fresh) { $case.Limit }
             if ($case.Limit) { $fixtureFailures[$case.Limit] = 'usage_limit' }
+            if ($case.ExtraLimit) { $fixtureFailures[$case.ExtraLimit] = 'usage_limit' }
             $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
             & $fixtureLauncher @launchArgs -Feature 'Fixture' -RunId $run.RunId
             $ended = & $suspend -RunId $run.RunId -EvidenceRoot $evidence | ConvertFrom-Json
@@ -496,7 +519,7 @@ function Test-ReviewerPipeline {
                 Assert-True ($statusBefore -ceq $statusAfter) 'The submodule fixture changed the parent status.'
             }
             $pauseAt = $null
-            $retryStep = $case.Limit
+            $retryStep = @($case.Limit, $case.ExtraLimit)
             $fixtureFailures.Clear()
             if ($case.ResumeSetup) {
                 $fixtureScenario = 'resume_setup'
@@ -510,8 +533,15 @@ function Test-ReviewerPipeline {
                     $fixtureScenario = 'baseline'
                 }
                 $failedReport = Assert-Event $failedResume (& $watch -RunId $failedResume.RunId -EvidenceRoot $evidence -TimeoutSeconds 1) 'failed'
-                Assert-True ($failedReport.Problems -ccontains 'implement: usage_limit: Fixture provider failure.' -and
-                    $failedReport.Problems -ccontains 'launcher: setup: Fixture resume setup failed.') 'An inherited usage limit hid the current setup failure.'
+                Assert-True ($failedReport.Problems -ccontains 'launcher: setup: Fixture resume setup failed.' -and
+                    $failedReport.Steps.Count -eq $case.Completed) 'The resume report lost the setup failure or recorded steps that did not run.'
+                foreach ($limitedStep in $retryStep | Where-Object { $_ }) {
+                    Assert-True ($failedReport.Problems -ccontains "${limitedStep}: usage_limit: Fixture provider failure.") "A setup failure hid the inherited usage limit for $limitedStep."
+                }
+                if ($case.Next -eq 'reviews') {
+                    Assert-True (($failedReport.Reviewers.Status -join ',') -ceq 'active,active,active' -and
+                        'review_b' -cin $failedReport.MissingReviewOutputs -and 'review_c' -cin $failedReport.MissingReviewOutputs) 'The setup failure left stale reviewer absences.'
+                }
             }
             # Resume must not need the fresh-run alias configuration.
             Remove-Item -LiteralPath $modelPath
@@ -555,6 +585,39 @@ function Test-ReviewerPipeline {
             } else {
                 Assert-True (($report.Problems -join ',') -ceq ($baseline.Problems -join ',')) 'Resume added unexpected report problems.'
             }
+            if ($case.Next -eq 'cross_checks' -and $case.ExtraLimit) {
+                $statusProbe = @{ Step = 'cross_check_b' }
+                $fixtureFailures.cross_check_b = 'provider_error'
+                $failedRetry = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+                try {
+                    & $fixtureLauncher @launchArgs -ResumeFrom $run.Transcript -RunId $failedRetry.RunId
+                    throw 'The resumed cross-check did not fail.'
+                } catch {
+                    Assert-True ($_.Exception.Data['ReviewFailure'].reason -eq 'provider_error') 'The retry failed for the wrong reason.'
+                }
+                $failedReport = Assert-Event $failedRetry (& $watch -RunId $failedRetry.RunId -EvidenceRoot $evidence -TimeoutSeconds 1) 'failed'
+                Assert-True ($statusProbe.Result.State -eq 'running' -and
+                    ($statusProbe.Result.Reviewers.Status -join ',') -ceq 'active,active,active') 'Status kept the paused phase absences during a retry.'
+                Assert-True (($failedReport.Reviewers.Status -join ',') -ceq 'active,active,active' -and
+                    ($failedReport.MissingReviewOutputs -join ',') -ceq 'cross_check_b' -and
+                    ($failedReport.Problems -join ',') -ceq 'cross_check_b: usage_limit: Fixture provider failure.,cross_check_b: provider_error: Fixture provider failure.' -and
+                    $null -eq $failedReport.Findings[0].Priority -and $failedReport.Findings[0].Outcome -eq 'not_fixed' -and
+                    $failedReport.Findings[0].Assessments[0].Verdict -eq 'cross_check_unavailable') 'A failed retry retained a stale absence or produced a known priority.'
+                $fixtureFailures.Clear()
+                $statusProbe = $null
+
+                $unavailablePath = "$($run.Transcript).unavailable"
+                Move-Item -LiteralPath $run.Transcript -Destination $unavailablePath
+                try {
+                    $status = & $getStatus -RunId $resumed.RunId -EvidenceRoot $evidence | ConvertFrom-Json
+                    Assert-True ($status.State -eq 'terminal' -and $status.Event.Type -eq 'findings_ready' -and
+                        ($status.Steps.Step -join ',') -ceq 'cross_check_b,cross_check_c,triage' -and
+                        ($status.Reviewers.Status -join ',') -ceq 'unavailable,active,active' -and
+                        $status.Problems[0] -like 'Resume history unavailable.*') 'Missing resume history hid the saved outcome, current steps, or unavailable reviewer state.'
+                } finally {
+                    Move-Item -LiteralPath $unavailablePath -Destination $run.Transcript
+                }
+            }
         }
 
         $pauseAt = $null
@@ -581,6 +644,7 @@ function Test-ReviewerPipeline {
 
         $fixtureFailures.review_a = 'usage_limit'
         $fixtureFailures.review_b = 'provider_error'
+        $statusProbe = @{ Step = 'review_b' }
         $mixed = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
         try {
             & $fixtureLauncher @launchArgs -ReviewPending -RunId $mixed.RunId
@@ -588,7 +652,118 @@ function Test-ReviewerPipeline {
         } catch {
             Assert-True ($_.Exception.Data['ReviewFailure'].reason -eq 'provider_error') 'A usage limit hid another failure.'
         }
+        Assert-True ($statusProbe.Result.State -eq 'running' -and $statusProbe.Result.Reviewers[0].Status -eq 'absent' -and
+            $statusProbe.Result.Steps[1].State -eq 'start') 'The dropout was not visible while its peers were still running.'
+        $statusProbe = $null
         $null = Assert-Event $mixed (& $watch -RunId $mixed.RunId -EvidenceRoot $evidence -TimeoutSeconds 1) 'failed'
+        $fixtureFailures.Clear()
+
+        $models.aliases.Remove('@reviewer-c')
+        $fixtureLetters = @('a', 'b')
+        Set-Content -LiteralPath $modelPath -Value (ConvertTo-Json $models -Depth 6)
+        $twoRun = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        & $fixtureLauncher @launchArgs -ReviewPending -RunId $twoRun.RunId
+        $two = Assert-Event $twoRun (& $watch -RunId $twoRun.RunId -EvidenceRoot $evidence -TimeoutSeconds 1) 'findings_ready'
+        Assert-True (($two.Reviewers.Status -join ',') -ceq 'active,active') 'The report omitted active reviewer states.'
+
+        $fixtureFailures.review_b = 'usage_limit'
+        $essential = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        & $fixtureLauncher @launchArgs -ReviewPending -RunId $essential.RunId
+        $line = & $watch -RunId $essential.RunId -EvidenceRoot $evidence -TimeoutSeconds 1
+        $essentialReport = Assert-Event $essential $line 'paused'
+        $event = $line | ConvertFrom-Json
+        Assert-True ($event.Reason.Step -eq 'review_b' -and $event.NextPhase -eq 'reviews' -and
+            $essentialReport.Reviewers[1].Status -eq 'absent' -and ($essentialReport.Steps.Step -join ',') -ceq 'review_a') 'Losing one of two reviewers did not pause before cross-check.'
+        $fixtureFailures.Clear()
+
+        $fixtureLetters = @('a', 'b', 'c')
+        Set-Content -LiteralPath $modelPath -Value $modelJson
+        $fixtureReviewAbsent = @('c')
+        $fixtureFailures.review_c = 'usage_limit'
+        $reviewDrop = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        & $fixtureLauncher @launchArgs -Feature 'Fixture' -RunId $reviewDrop.RunId
+        $dropped = Assert-Event $reviewDrop (& $watch -RunId $reviewDrop.RunId -EvidenceRoot $evidence -TimeoutSeconds 1) 'findings_ready'
+        $status = & $getStatus -RunId $reviewDrop.RunId -EvidenceRoot $evidence | ConvertFrom-Json
+        $reviewer = $dropped.Reviewers[2]
+        Assert-True (!$dropped.MissingReviewOutputs.Count -and $dropped.Findings.Count -eq 2 -and
+            $reviewer.Letter -eq 'c' -and $reviewer.Provider -eq 'agy' -and $reviewer.Model -eq 'fixture-c' -and
+            $reviewer.Status -eq 'absent' -and $reviewer.Step -eq 'review_c' -and $reviewer.Reason.Class -eq 'usage_limit' -and
+            $status.Reviewers[2].Status -eq 'absent' -and $dropped.Problems.Count -eq 1 -and
+            $dropped.Problems[0] -cmatch '^Reviewer c absent at review_c .*Reset time 2026-12-05.*Fixture provider failure\.$') 'The report or status lost the absence, reset time, or provider message.'
+        for ($i = 0; $i -lt $two.Findings.Count; $i++) {
+            $finding = $dropped.Findings[$i]
+            Assert-True (@($finding.Votes -ceq 'absent').Count -eq 1 -and
+                @($finding.Assessments | Where-Object { $_.Verdict -eq 'absent' -and $_.Reviewer -eq 'cross_check_c' }).Count -eq 1) 'A peer finding lost the absent vote or assessment.'
+            $finding.Votes = @($finding.Votes -cne 'absent')
+            $finding.Assessments = @($finding.Assessments | Where-Object Verdict -ne 'absent')
+            Assert-True ((ConvertTo-Json $finding -Depth 10 -Compress) -ceq
+                (ConvertTo-Json $two.Findings[$i] -Depth 10 -Compress)) 'A review dropout changed the equivalent two-reviewer finding.'
+        }
+
+        # Use the source binding even if the alias was removed. Then look past an absent round
+        # for the reviewer's most recent completed session.
+        $models.aliases.Remove('@reviewer-c')
+        Set-Content -LiteralPath $modelPath -Value (ConvertTo-Json $models -Depth 6)
+        $sourceRun = $reviewDrop
+        foreach ($round in 'fresh return', 'absent again', 'cached return') {
+            $originalSessions = [pscustomobject](Get-ReviewContinuation $sourceRun.Transcript $workspace).SourceReviewers
+            $fixtureFailures.Clear()
+            $fixtureReviewAbsent = @()
+            if ($round -eq 'absent again') {
+                $fixtureFailures.review_c = 'usage_limit'
+                $fixtureReviewAbsent = @('c')
+            }
+            if ($round -eq 'fresh return') {
+                Assert-True (!$originalSessions.c.SessionId) 'The returning reviewer used a session from a failed turn.'
+            } elseif ($round -eq 'cached return') {
+                Assert-True ($originalSessions.c.SessionId -eq $stableSessions.review_c) 'The returning reviewer lost its completed session in the round history.'
+            }
+            $next = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+            & $fixtureLauncher @launchArgs -ContinueFrom $sourceRun.Transcript -Corrections 'Fixture corrections' -Feature 'Fixture' -RunId $next.RunId
+            $report = Assert-Event $next (& $watch -RunId $next.RunId -EvidenceRoot $evidence -TimeoutSeconds 1) 'findings_ready'
+            $expectedStatus = if ($fixtureReviewAbsent) { 'absent' } else { 'active' }
+            Assert-True ($report.Findings[0].TriageNote -and !$report.MissingReviewOutputs.Count -and $report.Reviewers[2].Status -eq $expectedStatus -and
+                @($report.Findings[0].Votes -ceq 'absent').Count -ge 1) "Continue lost current reviewer status or prior votes for $round."
+            $sourceRun = $next
+        }
+
+        Set-Content -LiteralPath $modelPath -Value $modelJson
+        $fixtureCheckAbsent = @('c')
+        $fixtureFailures.cross_check_c = 'usage_limit'
+        $pauseAt = 'cross_check_a'
+        $checkDrop = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        & $fixtureLauncher @launchArgs -Feature 'Fixture' -RunId $checkDrop.RunId
+        $null = Assert-Event $checkDrop (& $watch -RunId $checkDrop.RunId -EvidenceRoot $evidence -TimeoutSeconds 1) 'paused'
+        $pauseAt = $null
+        $fixtureFailures.Clear()
+        $resumed = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        & $fixtureLauncher @launchArgs -ResumeFrom $checkDrop.Transcript -RunId $resumed.RunId
+        $report = Assert-Event $resumed (& $watch -RunId $resumed.RunId -EvidenceRoot $evidence -TimeoutSeconds 1) 'findings_ready'
+        $status = & $getStatus -RunId $resumed.RunId -EvidenceRoot $evidence | ConvertFrom-Json
+        $continuation = Get-ReviewContinuation $resumed.Transcript $workspace
+        Assert-True (!$report.MissingReviewOutputs.Count -and $report.Problems.Count -eq 1 -and
+            $report.Reviewers[2].Status -eq 'absent' -and $status.Reviewers[2].Step -eq 'cross_check_c' -and
+            ($status.Steps.Step -join ',') -ceq 'triage' -and $continuation.SourceReviewers.c.SessionId -eq $stableSessions.review_c -and
+            $report.Findings[0].Votes -ccontains 'absent' -and
+            ($report.Findings[2].Votes -join ',') -ceq 'P1,P3,needs_evidence:P2' -and
+            $report.Findings[2].Priority -eq 'P2' -and $report.Findings[2].Outcome -eq 'fix_if_evidence_found') 'A cross-check dropout lost its finder vote, peer assessments, or completed review session across resume.'
+
+        $fixtureReviewAbsent = @('c')
+        $fixtureCheckAbsent = @()
+        $fixtureFailures.review_c = 'usage_limit'
+        $fixtureFailures.cross_check_b = 'usage_limit'
+        $phasePause = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        & $fixtureLauncher @launchArgs -ReviewPending -RunId $phasePause.RunId
+        $line = & $watch -RunId $phasePause.RunId -EvidenceRoot $evidence -TimeoutSeconds 1
+        $null = Assert-Event $phasePause $line 'paused'
+        Assert-True (($line | ConvertFrom-Json).Reason.Step -eq 'cross_check_b') 'The pause did not identify the limit that dropped the count below two.'
+        $fixtureFailures.Clear()
+        $retryStep = 'cross_check_b'
+        $resumed = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+        & $fixtureLauncher @launchArgs -ResumeFrom $phasePause.Transcript -RunId $resumed.RunId
+        $report = Assert-Event $resumed (& $watch -RunId $resumed.RunId -EvidenceRoot $evidence -TimeoutSeconds 1) 'findings_ready'
+        Assert-True (($report.Reviewers.Status -join ',') -ceq 'active,active,absent' -and
+            $report.Problems.Count -eq 1 -and $report.Findings[0].TriageNote) 'Resume did not retry only the usage limit from the paused phase.'
     } finally {
         Remove-Item -LiteralPath $fixtureRoot -Recurse -Force
     }
@@ -648,6 +823,8 @@ try {
     }
     $voteCases = @(
         @{ Votes = 'P1', 'P2'; Outcome = 'fix'; Priority = 'P2' }
+        @{ Votes = 'P1', 'P2', 'absent'; Outcome = 'fix'; Priority = 'P2' }
+        @{ Votes = 'P1', 'needs_evidence:P2', 'absent', 'absent'; Outcome = 'fix_if_evidence_found'; Priority = 'P2' }
         @{ Votes = 'P1', 'needs_evidence:P1'; Outcome = 'fix_if_evidence_found'; Priority = 'P1' }
         @{ Votes = 'P1', 'needs_evidence:P3'; Outcome = 'not_fixed'; Priority = 'needs_evidence' }
         @{ Votes = 'needs_evidence:P1', 'needs_evidence:P2'; Outcome = 'fix_if_evidence_found'; Priority = 'P2' }
@@ -1299,11 +1476,11 @@ try {
         $stderrError.reason -eq 'provider_error' -and $stderrError.message -eq 'Fixture CLI crash.' -and
         $invalidOutput.reason -eq 'invalid_output' -and $invalidJson.reason -eq 'invalid_output') 'Provider failure or invalid output was misclassified.'
 
-    foreach ($scenario in 'usage', 'mixed', 'failed', 'early', 'incomplete', 'blocked', 'interrupted_before_start') {
+    foreach ($scenario in 'usage', 'mixed', 'failed', 'early', 'incomplete', 'blocked', 'interrupted_before_start', 'interrupted_after_dropout') {
         $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
         $lease = Start-ReviewRun $run $launch
         try {
-            if ($scenario -notin 'early', 'interrupted_before_start') { Write-ReviewRunStart $run $launch }
+            if ($scenario -notin 'early', 'interrupted_before_start', 'interrupted_after_dropout') { Write-ReviewRunStart $run $launch }
             switch ($scenario) {
                 { $_ -in 'usage', 'mixed' } {
                     $completedSession = [guid]::NewGuid().ToString()
@@ -1330,6 +1507,13 @@ try {
                     Write-ReviewRunFailure $run $launch $providerError.message $providerError
                 }
                 'early' { Write-ReviewRunFailure $run $launch 'Fixture setup failure.' }
+                'interrupted_after_dropout' {
+                    $limit = @{ step = 'review_c'; reason = 'usage_limit'; message = 'Try again after the usage window resets.' }
+                    Write-ReviewRunStart $run $launch '' @('a', 'b', 'c')
+                    Write-ReviewRunRecord $run 'node_start' @{ step = 'review_c' }
+                    Write-ReviewRunRecord $run 'reviewer_absent' ($limit + @{ letter = 'c' }) -Durable
+                    Write-ReviewRunRecord $run 'node_start' @{ step = 'cross_check_a' }
+                }
                 'incomplete' { Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable }
                 'blocked' {
                     Write-ReviewRunRecord $run 'node_complete' @{
@@ -1370,6 +1554,11 @@ try {
                     $terminal.Reason.Class -eq 'setup' -and $terminal.Recoverable -eq 'fresh') 'The early failure evidence is missing.' }
             'incomplete' { Assert-True ($report.Completed -and $report.MissingReviewOutputs.Count -eq 4 -and
                     ($eventLine | ConvertFrom-Json).Message -match 'cross_check_a') 'The incomplete run lost its missing output details.' }
+            'interrupted_after_dropout' {
+                Assert-True ($terminal.Reason.Class -eq 'interrupted' -and $terminal.Reason.Step -eq 'cross_check_a' -and
+                    $report.Reviewers[2].Status -eq 'absent' -and
+                    $report.Problems -ccontains 'Reviewer c absent at review_c (usage_limit). Reset time unknown. Try again after the usage window resets.') 'An earlier dropout hid the interrupted step or lost the provider guidance.'
+            }
             'blocked' { Assert-True ($report.Completed -and $report.Implementer.Questions[0] -ceq 'Which option?' -and
                     !$report.MissingReviewOutputs.Count) 'The blocked implementer question is missing.' }
             'interrupted_before_start' { Assert-True (!$report.Completed -and $report.Problems -match 'stopped before recording') 'The preflight interruption evidence is missing.' }

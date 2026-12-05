@@ -209,10 +209,27 @@ function Receive-ReviewStep($Step) {
     $turn
 }
 
-function Invoke-ReviewSteps([hashtable[]]$Specs, [switch]$Optional) {
+function Write-ReviewStepFailure($Spec, $Failure, [switch]$ReviewerPhase) {
+    $Failure.step = $Spec.Id
+    $Failure.provider = $Spec.Provider
+    $Failure.model = $Spec.Model
+    if ($ReviewerPhase -and $Failure.reason -eq 'usage_limit') {
+        $side = $Spec.Id[-1].ToString()
+        $absence = $Failure.Clone()
+        $absence.Remove('session_id')
+        $absence.letter = $side
+        # Publish the dropout before the failure so a stopped launcher can still identify it.
+        Write-ReviewRunRecord $Run 'reviewer_absent' $absence -Durable
+        $absentReviewers[$side] = $absence
+    }
+    Write-ReviewRunRecord $Run 'node_failed' $Failure
+}
+
+function Invoke-ReviewSteps([hashtable[]]$Specs, [switch]$Optional, [switch]$ReviewerPhase) {
     $active = [Collections.Generic.List[hashtable]]::new()
     $results = @{}
     $failed = [Collections.Generic.List[hashtable]]::new()
+    $workingAtStart = if ($ReviewerPhase) { $reviewerLetters.Count - $absentReviewers.Count }
     try {
         foreach ($spec in $Specs) {
             try {
@@ -220,11 +237,8 @@ function Invoke-ReviewSteps([hashtable[]]$Specs, [switch]$Optional) {
             } catch {
                 $failure = $_.Exception.Data['ReviewFailure']
                 if (!$failure) { $failure = @{ reason = 'setup'; message = $_.Exception.Message } }
-                $failure.step = $spec.Id
-                $failure.provider = $spec.Provider
-                $failure.model = $spec.Model
+                Write-ReviewStepFailure $spec $failure -ReviewerPhase:$ReviewerPhase
                 $failed.Add($failure)
-                Write-ReviewRunRecord $Run 'node_failed' $failure
             }
         }
         while ($active.Count) {
@@ -236,11 +250,8 @@ function Invoke-ReviewSteps([hashtable[]]$Specs, [switch]$Optional) {
             } catch {
                 $failure = $_.Exception.Data['ReviewFailure']
                 if (!$failure) { $failure = @{ reason = 'interrupted'; message = $_.Exception.Message } }
-                $failure.step = $step.Spec.Id
-                $failure.provider = $step.Spec.Provider
-                $failure.model = $step.Spec.Model
+                Write-ReviewStepFailure $step.Spec $failure -ReviewerPhase:$ReviewerPhase
                 $failed.Add($failure)
-                Write-ReviewRunRecord $Run 'node_failed' $failure
             } finally {
                 $active.RemoveAt($index)
                 Close-ReviewStep $step
@@ -249,6 +260,11 @@ function Invoke-ReviewSteps([hashtable[]]$Specs, [switch]$Optional) {
         $otherFailures = @($failed | Where-Object reason -ne 'usage_limit')
         $failure = if ($otherFailures.Count) {
             if (!$Optional) { Select-ReviewStepFailure $otherFailures }
+        } elseif ($ReviewerPhase) {
+            if ($reviewerLetters.Count - $absentReviewers.Count -lt 2) {
+                # This failure brought the working count from two to one.
+                $failed[$workingAtStart - 2]
+            }
         } elseif ($failed.Count) { $failed[0] }
         if ($failure) {
             $exception = [InvalidOperationException]::new(
@@ -262,7 +278,7 @@ function Invoke-ReviewSteps([hashtable[]]$Specs, [switch]$Optional) {
     }
 }
 
-function Invoke-ReviewPhase([hashtable[]]$Specs, [switch]$Optional) {
+function Invoke-ReviewPhase([hashtable[]]$Specs, [switch]$Optional, [switch]$ReviewerPhase) {
     $results = @{}
     $pending = @(foreach ($spec in $Specs) {
         $completed = if ($Resume) { $Resume.Completed[$spec.Id] }
@@ -278,7 +294,7 @@ function Invoke-ReviewPhase([hashtable[]]$Specs, [switch]$Optional) {
         }
     })
     if ($pending.Count) {
-        $newResults = Invoke-ReviewSteps $pending -Optional:$Optional
+        $newResults = Invoke-ReviewSteps $pending -Optional:$Optional -ReviewerPhase:$ReviewerPhase
         foreach ($id in $newResults.Keys) { $results[$id] = $newResults[$id] }
     }
     $results
@@ -333,6 +349,7 @@ try {
     $phase = if ($Resume) { $Resume.Pause.next_phase } elseif ($Mode -eq 'review') { 'reviews' } else { $Mode }
     $modelAliases = if (!$Resume -and $Mode -ne 'continue') { Read-ReviewModelAliases }
     $reviewerLetters = @(if ($Resume) { $Resume.Source.ReviewerLetters } elseif ($Mode -eq 'continue') { $SourceReviewerLetters } else { Get-ReviewerLetters $modelAliases })
+    $absentReviewers = if ($Resume) { $Resume.Absent } else { @{} }
     $aliases = @(foreach ($side in $reviewerLetters) {
         if (!$Resume -and ($Mode -ne 'continue' -or !$SourceReviewers[$side])) { "reviewer-$side" }
     })
@@ -485,17 +502,21 @@ try {
             Write-ReviewStepSetupFailure "review_$side" $reviewerModels[$side] $_
             throw
         }
-        $reviews = Invoke-ReviewPhase $reviewSpecs
+        $reviews = Invoke-ReviewPhase $reviewSpecs -ReviewerPhase
         $phase = 'cross_checks'
     }
     $crossChecks = if ($Resume) { $Resume.Completed }
     if ($phase -eq 'cross_checks') {
         if (Test-ReviewPauseRequest $phase) { return }
+        $working = @($reviewerLetters | Where-Object { !$absentReviewers.ContainsKey($_) })
+        $absentLetters = if ($absentReviewers.Count) {
+            ($reviewerLetters | Where-Object { $absentReviewers.ContainsKey($_) }) -join ', '
+        } else { 'none' }
         try {
-            $side = $reviewerLetters[0]
+            $side = $working[0]
             Assert-ReviewPromptEntries $prompts 'CrossCheck'
-            $crossCheckSpecs = foreach ($side in $reviewerLetters) {
-                $peerFindings = @(foreach ($peer in $reviewerLetters -cne $side) {
+            $crossCheckSpecs = foreach ($side in $working) {
+                $peerFindings = @(foreach ($peer in $working -cne $side) {
                     foreach ($finding in $reviews["review_$peer"].Result.findings) {
                         [pscustomobject]@{
                             id = "$peer/$($finding.id)"; location = $finding.location; evidence = $finding.evidence
@@ -506,7 +527,7 @@ try {
                 $peerJson = ConvertTo-Json -InputObject $peerFindings -Depth 20
                 $reviewerModels[$side] + @{
                     Id = "cross_check_$side"
-                    Prompt = $prompts.CrossCheck -f $prompts.ReadOnly, $prompts.SearchRules, $peerJson
+                    Prompt = $prompts.CrossCheck -f $prompts.ReadOnly, $prompts.SearchRules, $peerJson, $absentLetters
                     Schema = $prompts.ReviewSchema; SessionId = [guid]$reviews["review_$side"].SessionId; WriteAccess = $false
                 }
             }
@@ -514,7 +535,7 @@ try {
             Write-ReviewStepSetupFailure "cross_check_$side" $reviewerModels[$side] $_
             throw
         }
-        $crossChecks = Invoke-ReviewPhase $crossCheckSpecs
+        $crossChecks = Invoke-ReviewPhase $crossCheckSpecs -ReviewerPhase
         $phase = 'triage'
     }
 
@@ -528,13 +549,16 @@ try {
             RunId = if ($Resume) { $Resume.Source.RoundId } else { $Run.RunId }
             VcsGuide = $VcsGuide; Corrections = $Corrections
             EvidenceResults = $implementer.Result.evidence_results
+            AbsentReviewers = @(foreach ($side in $reviewerLetters) {
+                if ($absentReviewers.ContainsKey($side)) { @{ Letter = $side; Step = $absentReviewers[$side].step } }
+            })
             RequiredSourceIds = @(foreach ($side in $reviewerLetters) {
                 foreach ($finding in $reviews["review_$side"].Result.findings) { "$side/$($finding.id)" }
             }) + @($PreviousOpen | ForEach-Object SourceIds)
         }
         foreach ($side in $reviewerLetters) {
-            $roundInput["review_$side"] = $reviews["review_$side"].Result
-            $roundInput["cross_check_$side"] = $crossChecks["cross_check_$side"].Result
+            if ($reviews.ContainsKey("review_$side")) { $roundInput["review_$side"] = $reviews["review_$side"].Result }
+            if ($crossChecks.ContainsKey("cross_check_$side")) { $roundInput["cross_check_$side"] = $crossChecks["cross_check_$side"].Result }
         }
         if (!$SourceTriage -or $TriageNeedsEarlierIssues) {
             $roundInput.PreviousOpen = $PreviousOpen

@@ -15,6 +15,8 @@ $status = [ordered]@{
     Workspace = $null
     Transcript = $run.Transcript
     Steps = @()
+    Reviewers = @()
+    Problems = @()
     Event = $null
 }
 
@@ -37,21 +39,42 @@ if ([IO.File]::Exists($run.Launch)) {
             $reader.Dispose()
         }
         $steps = [ordered]@{}
-        for ($i = 0; $i -lt $lines.Count - 1; $i++) {
-            if (!$lines[$i]) { continue }
-            $entry = $lines[$i] | ConvertFrom-Json
-            if ($entry.type -in @('node_start', 'node_complete', 'node_failed')) {
+        $nodes = @{}
+        $events = @(for ($i = 0; $i -lt $lines.Count - 1; $i++) {
+            if ($lines[$i]) { $lines[$i] | ConvertFrom-Json }
+        })
+        $start = $events | Where-Object type -eq 'workflow_start' | Select-Object -First 1
+        $prior = $null
+        if ($start.resume_from) {
+            try {
+                $prior = Read-ReviewRoundTranscript $start.resume_from $launch.Workspace
+            } catch {
+                $status.Problems = @("Resume history unavailable. $($_.Exception.Message)")
+            }
+        }
+        $absent = Get-ReviewAbsences (@($prior.RoundEvents) + $events)
+        foreach ($entry in $events) {
+            if ($entry.type -in 'node_start', 'node_complete') { $nodes[$entry.step] = $entry }
+            if ($entry.type -in 'node_failed', 'reviewer_absent' -and !$nodes.ContainsKey($entry.step)) {
+                $nodes[$entry.step] = $entry
+            }
+            if ($entry.type -in 'node_start', 'node_complete', 'node_failed', 'reviewer_absent') {
                 $steps[$entry.step] = [ordered]@{
                     Step = $entry.step
-                    State = $entry.type.Substring('node_'.Length)
+                    State = if ($entry.type -eq 'reviewer_absent') { 'failed' } else { $entry.type.Substring('node_'.Length) }
                     UpdatedAt = $entry.ts
                 }
-                if ($entry.type -eq 'node_failed') {
+                if ($entry.type -in 'node_failed', 'reviewer_absent') {
                     $steps[$entry.step].Reason = ConvertTo-ReviewFailureReason $entry
                 }
             }
         }
         $status.Steps = @($steps.Values)
+        if ($start) {
+            $letters = if ($null -eq $start.reviewers) { 'a', 'b' } else { $start.reviewers }
+            $historyUnavailable = $start.resume_from -and !$prior
+            $status.Reviewers = @(Get-ReviewReviewerStates $letters $start.reviewer_models $absent $nodes -HistoryUnavailable:$historyUnavailable)
+        }
     }
 }
 
