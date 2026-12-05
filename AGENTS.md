@@ -17,9 +17,9 @@ This repository contains the feature-review skill that implements or reviews cha
 
 ## Dogfooding
 
-Use the existing development checkout under `C:\Develop`, beside `C:\Develop\implement-ticket`. Keep both folder names. implement-ticket's `scripts/Get-RoundFindings.ps1` resolves the report relative to its own script folder.
+Use the existing development checkouts. The `feature-review` and `implement-ticket` checkouts sit side by side in one folder, for example `C:\Develop` on Windows or `~/Develop/ai-skills` on macOS. Keep both folder names. implement-ticket's `scripts/Get-RoundFindings.ps1` resolves the report relative to its own script folder.
 
-Dogfooding runs use the existing installed checkouts under `C:\Users\User\.agents\skills`. Claude Code accesses them through the links in `C:\Users\User\.claude\skills`. Treat the installed copies as read-only. The user commits and pushes from the dev clones, then updates the installed copies with `git pull`.
+Dogfooding runs use the existing installed checkouts under `~/.agents/skills`. Claude Code accesses them through the links in `~/.claude/skills`. Treat the installed copies as read-only. The user commits and pushes from the dev clones, then updates the installed copies with `git pull`.
 
 A run uses the installed copy's prompts, `models.yaml`, and scripts, even when the target workspace is the development checkout.
 
