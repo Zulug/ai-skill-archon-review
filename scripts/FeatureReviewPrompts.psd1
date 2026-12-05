@@ -241,13 +241,14 @@ when you can support them with evidence.
 Continue your independent review in this conversation. Use your earlier investigation
 and the findings from the peers whose reviews completed. Reviewers absent at review: {3}.
 Assess each peer finding based on the code and version control evidence. Confirm, dispute, or
-request more evidence. Explain the verdict and assign or adjust the priority where warranted,
-using the priority scale from your initial review.
+request more evidence, and explain the verdict. Peer findings come without the finder's priority.
+For confirmed and needs_evidence, give your own priority P0-P3 using the priority scale from your
+initial review. For disputed, set priority to none.
 
 For needs_evidence, fill evidence_to_check with the specific evidence to verify. Use if_found
 and if_not_found for the proposed resolution in each case. Set priority to the priority if
-the evidence is found. Use unassigned to keep the finder's priority. For confirmed and
-disputed verdicts, set evidence_to_check, if_found, and if_not_found to null.
+the evidence is found. For confirmed and disputed verdicts, set evidence_to_check, if_found,
+and if_not_found to null.
 
 {0}
 {1}
@@ -320,7 +321,7 @@ needs to be measured.
         "properties": {
           "peer_id": { "type": "string" },
           "verdict": { "type": "string", "enum": ["confirmed", "disputed", "needs_evidence"] },
-          "priority": { "type": "string", "enum": ["P0", "P1", "P2", "P3", "unassigned"] },
+          "priority": { "type": "string", "enum": ["P0", "P1", "P2", "P3", "none"] },
           "rationale": { "type": "string" },
           "evidence_to_check": { "type": ["string", "null"] },
           "if_found": { "type": ["string", "null"] },

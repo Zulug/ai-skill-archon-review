@@ -117,11 +117,12 @@ function Get-SourceFindings($Outputs, [string[]]$ReviewerLetters, $AssessmentGro
                 Impact = $finding.impact
                 ProposedFix = $finding.proposed_fix
                 Votes = @($finding.priority; foreach ($assessment in $assessments) {
+                    # Older transcripts use unassigned for the finder's priority.
                     $priority = if ($assessment.Priority -ceq 'unassigned') { $finding.priority } else { $assessment.Priority }
                     switch -CaseSensitive ($assessment.Verdict) {
-                        'confirmed' { $priority }
+                        'confirmed' { if ($priority -ceq 'none') { 'dispute' } else { $priority } }
                         'disputed' { 'dispute' }
-                        'needs_evidence' { "needs_evidence:$priority" }
+                        'needs_evidence' { if ($priority -ceq 'none') { 'dispute' } else { "needs_evidence:$priority" } }
                         'absent' { 'absent' }
                     }
                 })
@@ -369,6 +370,13 @@ foreach ($checker in $reviewedLetters) {
     }
     $invalid = @($group.Keys | Where-Object { $_ -cnotmatch '^[a-z]/' -or $_.Substring(0, 1) -cnotin $peers } | Sort-Object -CaseSensitive)
     if ($invalid.Count) { $problems.Add("cross_check_$checker assessed IDs without a valid peer prefix: $($invalid -join ', ').") }
+}
+foreach ($source in $currentSources) {
+    foreach ($assessment in $source.Assessments) {
+        if ($assessment.Verdict -cin @('confirmed', 'needs_evidence') -and $assessment.Priority -ceq 'none') {
+            $problems.Add("$($assessment.Reviewer) gave priority none to $($source.Id) with verdict $($assessment.Verdict), so it counts as dispute.")
+        }
+    }
 }
 function Set-ResumedTurnUsage($Step, $PriorTokens, $PriorUsd, [string]$PriorLabel) {
     if ($Step.Provider -in @('codex', 'agy')) {

@@ -520,7 +520,7 @@ try {
                     foreach ($finding in $reviews["review_$peer"].Result.findings) {
                         [pscustomobject]@{
                             id = "$peer/$($finding.id)"; location = $finding.location; evidence = $finding.evidence
-                            impact = $finding.impact; proposed_fix = $finding.proposed_fix; priority = $finding.priority
+                            impact = $finding.impact; proposed_fix = $finding.proposed_fix
                         }
                     }
                 })

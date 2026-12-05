@@ -124,6 +124,8 @@ function Test-ReviewerPipeline {
                         $peerFindings = ($spec.Prompt -split 'Peer findings \(JSON\):\s*', 2)[1] | ConvertFrom-Json
                         $expectedIds = @($others | ForEach-Object { "$_/F1" })
                         Assert-True (($peerFindings.id -join ',') -ceq ($expectedIds -join ',')) "$($spec.Id) received incorrect peer IDs."
+                        Assert-True (!($peerFindings | Where-Object { $_.PSObject.Properties.Name -ccontains 'priority' })) "$($spec.Id) received a finder's priority."
+                        Assert-True ($spec.Prompt -cnotmatch 'unassigned') "$($spec.Id) mentions unassigned."
                         if ($fixtureScenario -eq 'missing' -and $side -eq 'c') { return }
                         @{
                             findings = @()
@@ -874,6 +876,26 @@ try {
         ($finding.Votes -join ',') -ceq 'P2,needs_evidence:P2,P1,needs_evidence:P1' -and
         $finding.EvidenceChecks.Count -eq 2 -and
         ($finding.EvidenceChecks.Priority -join ',') -ceq 'P2,P1') 'Both checks should be kept when either can make the issue fixable.'
+    # needs_evidence with priority none votes dispute and never becomes an evidence check.
+    $noneSources = @(
+        [pscustomobject]@{
+            Id = 'a/A1'
+            ExpectedVotes = 2
+            Votes = @('P2', 'needs_evidence:P2')
+            Assessments = @([pscustomobject]@{ Reviewer = 'cross_check_b'; Verdict = 'needs_evidence'; Priority = 'P2' })
+        }
+        [pscustomobject]@{
+            Id = 'a/A3'
+            ExpectedVotes = 2
+            Votes = @('P2', 'dispute')
+            Assessments = @([pscustomobject]@{ Reviewer = 'cross_check_b'; Verdict = 'needs_evidence'; Priority = 'none' })
+        }
+    )
+    $finding = ConvertTo-ReportFinding @{ Key = 'none_check'; SourceIds = @('a/A1', 'a/A3'); Status = 'new' } $noneSources
+    Assert-True ($finding.Outcome -ceq 'fix_if_evidence_found' -and $finding.Priority -ceq 'P2' -and
+        $finding.EvidenceChecks.Count -eq 1 -and $finding.EvidenceChecks[0].SourceId -ceq 'a/A1' -and
+        $finding.EvidenceChecks[0].Priority -ceq 'P2' -and
+        !@($finding.EvidenceChecks | Where-Object Priority -ceq 'none').Count) 'A needs_evidence assessment with priority none became an evidence check.'
 
     $claudeSession = [guid]::NewGuid().ToString()
     $firstResult = @{
@@ -1010,7 +1032,12 @@ try {
         if_not_found = 'Keep the parser unchanged.'
     }
     $conditionalCheck = @{ findings = @(); assessments = @($needsEvidence) }
-    Assert-True (Test-Json -Json (ConvertTo-Json $conditionalCheck -Depth 10) -Schema $prompts.ReviewSchema) 'The conditional assessment fails the review schema.'
+    Assert-True (!(Test-Json -Json (ConvertTo-Json $conditionalCheck -Depth 10) -Schema $prompts.ReviewSchema -ErrorAction SilentlyContinue)) 'The review schema accepts the legacy unassigned priority.'
+    $currentCheck = @{ findings = @(); assessments = @(
+        $needsEvidence.Clone() | ForEach-Object { $_.priority = 'P2'; $_ }
+        @{ peer_id = 'A2'; verdict = 'disputed'; priority = 'none'; rationale = 'Unreachable'; evidence_to_check = $null; if_found = $null; if_not_found = $null }
+    ) }
+    Assert-True (Test-Json -Json (ConvertTo-Json $currentCheck -Depth 10) -Schema $prompts.ReviewSchema) 'The review schema rejects an own priority or none.'
     Test-ReviewerPipeline
     $notFound = @{ key = 'old'; result = 'not_found'; evidence = 'Every caller rejects empty strings before parsing.' }
     $sourceTranscript = $null
@@ -1198,6 +1225,44 @@ try {
         }
         $sourceTranscript = $run.Transcript
     }
+
+    # A cross-checker that gives none votes dispute. none on confirmed or needs_evidence is a problem.
+    $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence
+    $lease = Start-ReviewRun $run $launch
+    try {
+        Write-ReviewRunStart $run $launch
+        Write-ReviewRunRecord $run 'node_complete' @{ step = 'implement'; output = $outputs.implement; session_id = $sessions.a; execution = $bindings.a }
+        $noneFindings = @(foreach ($id in 'A1', 'A2', 'A3') {
+            $noneFinding = $outputs.review_a.findings[0].Clone()
+            $noneFinding.id = $id
+            $noneFinding
+        })
+        $noneChecks = @(
+            @{ peer_id = 'A1'; verdict = 'disputed'; priority = 'none'; rationale = 'Unreachable' }
+            @{ peer_id = 'A2'; verdict = 'confirmed'; priority = 'none'; rationale = 'Agrees' }
+            $needsEvidence.Clone() | ForEach-Object { $_.peer_id = 'A3'; $_.priority = 'none'; $_ }
+        )
+        $noneOutputs = @{
+            review_a = @{ findings = $noneFindings }; review_b = @{ findings = @() }
+            cross_check_a = @{ assessments = @() }; cross_check_b = @{ assessments = $noneChecks }
+        }
+        foreach ($step in 'review_a', 'review_b', 'cross_check_a', 'cross_check_b') {
+            $side = $step[-1].ToString()
+            Write-ReviewRunRecord $run 'node_complete' @{ step = $step; output = $noneOutputs[$step]; session_id = $sessions[$side]; execution = $bindings[$side] }
+        }
+        Write-ReviewRunRecord $run 'workflow_complete' @{ status = 'completed' } -Durable
+    } finally {
+        $lease.Dispose()
+    }
+    $report = & $getReport -Transcript $run.Transcript -Workspace $workspace | ConvertFrom-Json
+    $noneProblems = @($report.Problems -clike 'cross_check_b gave priority none*')
+    Assert-True ($report.Findings.Count -eq 3 -and
+        (@($report.Findings | ForEach-Object { $_.Votes -join ',' }) -join ';') -ceq 'P2,dispute;P2,dispute;P2,dispute' -and
+        (@($report.Findings | ForEach-Object Outcome) -join ',') -ceq 'not_fixed,not_fixed,not_fixed' -and
+        (@($report.Findings | ForEach-Object { $_.Assessments[0].Priority }) -join ',') -ceq 'none,none,none' -and
+        !@($report.Findings | Where-Object { $_.EvidenceChecks }).Count) 'A none priority did not vote dispute.'
+    Assert-True ($noneProblems.Count -eq 2 -and $noneProblems[0] -clike '*a/A2*confirmed*' -and
+        $noneProblems[1] -clike '*a/A3*needs_evidence*') "A none priority on a confirmed or needs_evidence verdict was not reported. $($report.Problems -join ' ')"
 
     foreach ($scenario in 'current_resolved', 'omitted_current', 'omitted_earlier', 'recurrence_resolved', 'regressed', 'rereported_fix', 'carried_conditional', 'partial_evidence') {
         $run = Get-ReviewRunPaths ([guid]::NewGuid()) $evidence

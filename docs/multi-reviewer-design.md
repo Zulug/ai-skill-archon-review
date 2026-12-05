@@ -10,14 +10,19 @@ reviewers, *2N* with three. *N* also grows, mostly with duplicates.
 
 ## Priority of a finding
 
-The finder votes its proposed priority. Each peer contributes a cross-check vote.
+The finder votes its proposed priority. Each peer contributes a cross-check vote. Cross-checkers
+do not see the finder's priority, so each judges the priority on its own.
 
-- A peer that confirms votes its own priority. A confirmation marked `unassigned` votes the
-  finder's priority.
-- A peer that disputes votes `dispute`.
+- A peer that confirms votes its own priority, P0–P3.
+- A peer that disputes sets priority to `none` and votes `dispute`. A dispute with any other
+  priority also votes `dispute`.
 - A peer that asks for evidence names what to check and proposes a resolution for each result.
-  Its vote is recorded as `needs_evidence:<Px>`. The priority applies if the evidence is found.
-  `unassigned` uses that source finding's proposed priority.
+  Its vote is recorded as `needs_evidence:<Px>` with its own priority, P0–P3. The priority
+  applies if the evidence is found.
+- A confirmation or needs-evidence assessment with priority `none` counts as `dispute`. The
+  report lists it under problems, and it creates no evidence check.
+- Older transcripts can hold `unassigned` instead of a priority. The report reads it as the
+  finder's priority.
 - A reviewer absent at review or cross-check contributes an `absent` vote and verdict to
   each peer finding. If it completed its review, its findings keep their finder votes and
   the working peers assess them.
